@@ -157,6 +157,45 @@ const char* insight_diff_status_str(InsightDiffStatus status) noexcept {
     return "unchanged";
 }
 
+// Line-independent alignment bucket key:
+// - DB/HTTP per-call-site keys "<rule>:<subject>\x1F<file>\x1F<line>" strip trailing line
+//   and include origin_func so line shifts align via order-preserving DP.
+// - PHP and Memory per-symbol keys "<rule>:<sym>@<file>:<line>" strip declaration line
+//   (and PHP 8.4 closure line numbers) so adding comments/lines never causes false diffs.
+std::string insight_signature(const Diagnostic& d) {
+    const size_t sep1 = d.group_key.find('\x1F');
+    if (sep1 != std::string::npos) {
+        const size_t sep2 = d.group_key.find('\x1F', sep1 + 1);
+        if (sep2 != std::string::npos) {
+            std::string k = d.group_key.substr(0, sep2 + 1);
+            k.append(normalize_closure_name(d.origin_func));
+            return k;
+        }
+    }
+    if (d.category == DiagnosticCategory::Php || d.rule_id == "mem.hotspot" ||
+        d.rule_id == "mem.churn") {
+        if (!d.origin_func.empty() || !d.origin_file.empty()) {
+            const std::string sym_key = normalize_closure_name(d.origin_func);
+            std::string k;
+            k.reserve(d.rule_id.size() + sym_key.size() + d.origin_file.size() + 2);
+            k.append(d.rule_id);
+            k.push_back('\x1F');
+            k.append(sym_key);
+            k.push_back('\x1F');
+            k.append(d.origin_file);
+            return k;
+        }
+        const size_t at = d.group_key.rfind('@');
+        if (at != std::string::npos) {
+            const size_t colon = d.group_key.rfind(':');
+            if (colon != std::string::npos && colon > at) {
+                return d.group_key.substr(0, colon);
+            }
+        }
+    }
+    return d.group_key;
+}
+
 InsightCompareSummary compare_diagnoses(const TraceData& base_trace,
                                         const AnalysisResult& base_analysis,
                                         const DiagnosisResult& base_diag,
@@ -215,45 +254,6 @@ InsightCompareSummary compare_diagnoses(const TraceData& base_trace,
     const bool mem_comparable = base_analysis.has_memory && target_analysis.has_memory;
     const DiagnosisConfig default_cfg{};
 
-    // Line-independent alignment bucket key:
-    // - DB/HTTP per-call-site keys "<rule>:<subject>\x1F<file>\x1F<line>" strip trailing line
-    //   and include origin_func so line shifts align via order-preserving DP.
-    // - PHP and Memory per-symbol keys "<rule>:<sym>@<file>:<line>" strip declaration line
-    //   (and PHP 8.4 closure line numbers) so adding comments/lines never causes false diffs.
-    auto make_bucket_key = [&](const Diagnostic& d) -> std::string {
-        const size_t sep1 = d.group_key.find('\x1F');
-        if (sep1 != std::string::npos) {
-            const size_t sep2 = d.group_key.find('\x1F', sep1 + 1);
-            if (sep2 != std::string::npos) {
-                std::string k = d.group_key.substr(0, sep2 + 1);
-                k.append(normalize_closure_name(d.origin_func));
-                return k;
-            }
-        }
-        if (d.category == DiagnosticCategory::Php || d.rule_id == "mem.hotspot" ||
-            d.rule_id == "mem.churn") {
-            if (!d.origin_func.empty() || !d.origin_file.empty()) {
-                const std::string sym_key = normalize_closure_name(d.origin_func);
-                std::string k;
-                k.reserve(d.rule_id.size() + sym_key.size() + d.origin_file.size() + 2);
-                k.append(d.rule_id);
-                k.push_back('\x1F');
-                k.append(sym_key);
-                k.push_back('\x1F');
-                k.append(d.origin_file);
-                return k;
-            }
-            const size_t at = d.group_key.rfind('@');
-            if (at != std::string::npos) {
-                const size_t colon = d.group_key.rfind(':');
-                if (colon != std::string::npos && colon > at) {
-                    return d.group_key.substr(0, colon);
-                }
-            }
-        }
-        return d.group_key;
-    };
-
     struct Bucket {
         std::vector<const Diagnostic*> base;
         std::vector<const Diagnostic*> target;
@@ -262,10 +262,10 @@ InsightCompareSummary compare_diagnoses(const TraceData& base_trace,
     buckets.reserve(base_diag.diagnostics.size() + target_diag.diagnostics.size());
 
     for (const auto& d : base_diag.diagnostics) {
-        buckets[make_bucket_key(d)].base.push_back(&d);
+        buckets[insight_signature(d)].base.push_back(&d);
     }
     for (const auto& d : target_diag.diagnostics) {
-        buckets[make_bucket_key(d)].target.push_back(&d);
+        buckets[insight_signature(d)].target.push_back(&d);
     }
 
     auto missing_side_unreliable = [&](const Diagnostic& present, bool missing_is_target) -> bool {

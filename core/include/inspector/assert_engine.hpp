@@ -67,6 +67,11 @@ struct AssertionReport {
     bool is_compare = false;
     std::string base_label;
     std::string target_label;
+    std::string base_endpoint;    // Canonical "METHOD /path" (query stripped)
+    std::string target_endpoint;  // Canonical "METHOD /path" (query stripped)
+    uint32_t base_samples = 0;    // Non-zero for multi-trace batch evaluations
+    uint32_t target_samples = 0;  // Non-zero for multi-trace batch evaluations
+    uint32_t warmup_trimmed = 0;  // Warm-up traces excluded per side
     uint32_t passed = 0;
     uint32_t failed = 0;
     uint32_t inconclusive = 0;
@@ -98,6 +103,13 @@ struct AssertionReport {
 [[nodiscard]] const char* assert_unit_str(AssertUnit unit) noexcept;
 [[nodiscard]] const char* assertion_status_str(AssertionStatus status) noexcept;
 
+// Exact rational helpers shared by single-trace and multi-trace batch evaluators.
+[[nodiscard]] int cmp_exact_rational(int64_t an, int64_t ad, int64_t bn, int64_t bd) noexcept;
+[[nodiscard]] bool eval_assert_op(int cmp, AssertOp op) noexcept;
+[[nodiscard]] std::string format_assert_value(double val, AssertUnit unit, bool signed_delta);
+[[nodiscard]] bool metric_uses_signed_display(std::string_view canonical_metric) noexcept;
+void append_json_exact_number(std::string& out, double v);
+
 // Parse a single assertion expression such as:
 //   "duration.regression_pct <= 10"
 //   "duration.regression_pct <= 10, min_delta=5ms"
@@ -118,8 +130,14 @@ struct AssertionReport {
     const std::vector<AssertionRule>& rules,
     std::string_view target_label = {});
 
+// Canonical "METHOD /path" label with uppercase method and ?query/#fragment stripped.
+[[nodiscard]] std::string canonical_trace_endpoint(std::string_view method,
+                                                   std::string_view uri);
+
 // Evaluate assertions against a base vs target trace comparison.
 // Supports both compare-pair metrics and target single-trace metrics.
+// If base and target have different canonical endpoints (method or URI path) and
+// allow_endpoint_mismatch is false, all assertions evaluate to Inconclusive.
 [[nodiscard]] AssertionReport evaluate_assertions_compare(
     const TraceData& base_trace,
     const AnalysisResult& base_analysis,
@@ -129,7 +147,8 @@ struct AssertionReport {
     const CompareResult& compare,
     const std::vector<AssertionRule>& rules,
     std::string_view base_label = {},
-    std::string_view target_label = {});
+    std::string_view target_label = {},
+    bool allow_endpoint_mismatch = false);
 
 // Format report as human-readable aligned text table.
 [[nodiscard]] std::string format_assertion_report_text(const AssertionReport& report);

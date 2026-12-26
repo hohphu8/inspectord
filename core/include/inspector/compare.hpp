@@ -312,6 +312,9 @@ struct CompareResult {
 [[nodiscard]] const char* diff_status_str(DiffStatus status) noexcept;
 [[nodiscard]] const char* insight_diff_status_str(InsightDiffStatus status) noexcept;
 
+// Line-independent identity shared by pair and batch insight comparisons.
+[[nodiscard]] std::string insight_signature(const Diagnostic& diagnostic);
+
 [[nodiscard]] InsightCompareSummary compare_diagnoses(const TraceData& base_trace,
                                                       const AnalysisResult& base_analysis,
                                                       const DiagnosisResult& base_diag,

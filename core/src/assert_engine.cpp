@@ -410,31 +410,93 @@ constexpr MetricSpec kMetricSpecs[] = {
     {"warning_insights",       "Warning insights",       AssertUnit::Count,   false, false, false, AssertUnit::Count},
     {"max_impact",             "Max insight impact",     AssertUnit::Count,   false, false, false, AssertUnit::Count},
 
+    // Batch percentile & aggregate metrics (also valid on single trace where p50==p95==p99==max)
+    {"duration.p50",           "Duration p50",           AssertUnit::TimeNs,  false, false, false, AssertUnit::TimeNs},
+    {"duration.p95",           "Duration p95",           AssertUnit::TimeNs,  false, false, false, AssertUnit::TimeNs},
+    {"duration.p99",           "Duration p99",           AssertUnit::TimeNs,  false, false, false, AssertUnit::TimeNs},
+    {"duration.max",           "Duration max",           AssertUnit::TimeNs,  false, false, false, AssertUnit::TimeNs},
+    {"peak_memory.p50",        "Peak memory p50",        AssertUnit::Bytes,   false, false, false, AssertUnit::Bytes},
+    {"peak_memory.p95",        "Peak memory p95",        AssertUnit::Bytes,   false, false, false, AssertUnit::Bytes},
+    {"peak_memory.p99",        "Peak memory p99",        AssertUnit::Bytes,   false, false, false, AssertUnit::Bytes},
+    {"peak_memory.max",        "Peak memory max",        AssertUnit::Bytes,   false, false, false, AssertUnit::Bytes},
+    {"net_memory.p50",         "Net memory p50",         AssertUnit::Bytes,   false, true,  false, AssertUnit::Bytes},
+    {"net_memory.p95",         "Net memory p95",         AssertUnit::Bytes,   false, true,  false, AssertUnit::Bytes},
+    {"net_memory.p99",         "Net memory p99",         AssertUnit::Bytes,   false, true,  false, AssertUnit::Bytes},
+    {"net_memory.max",         "Net memory max",         AssertUnit::Bytes,   false, true,  false, AssertUnit::Bytes},
+    {"queries.p50",            "SQL queries p50",        AssertUnit::Count,   false, false, false, AssertUnit::Count},
+    {"queries.p95",            "SQL queries p95",        AssertUnit::Count,   false, false, false, AssertUnit::Count},
+    {"queries.max",            "SQL queries max",        AssertUnit::Count,   false, false, false, AssertUnit::Count},
+    {"sql_time.p50",           "SQL time p50",           AssertUnit::TimeNs,  false, false, false, AssertUnit::TimeNs},
+    {"sql_time.p95",           "SQL time p95",           AssertUnit::TimeNs,  false, false, false, AssertUnit::TimeNs},
+    {"sql_time.max",           "SQL time max",           AssertUnit::TimeNs,  false, false, false, AssertUnit::TimeNs},
+    {"http_requests.p50",      "HTTP requests p50",      AssertUnit::Count,   false, false, false, AssertUnit::Count},
+    {"http_requests.p95",      "HTTP requests p95",      AssertUnit::Count,   false, false, false, AssertUnit::Count},
+    {"http_requests.max",      "HTTP requests max",      AssertUnit::Count,   false, false, false, AssertUnit::Count},
+    {"http_wall.p50",          "HTTP wall p50",          AssertUnit::TimeNs,  false, false, false, AssertUnit::TimeNs},
+    {"http_wall.p95",          "HTTP wall p95",          AssertUnit::TimeNs,  false, false, false, AssertUnit::TimeNs},
+    {"http_wall.max",          "HTTP wall max",          AssertUnit::TimeNs,  false, false, false, AssertUnit::TimeNs},
+    {"redis_commands.p50",     "Redis commands p50",     AssertUnit::Count,   false, false, false, AssertUnit::Count},
+    {"redis_commands.p95",     "Redis commands p95",     AssertUnit::Count,   false, false, false, AssertUnit::Count},
+    {"redis_commands.max",     "Redis commands max",     AssertUnit::Count,   false, false, false, AssertUnit::Count},
+    {"redis_time.p50",         "Redis time p50",         AssertUnit::TimeNs,  false, false, false, AssertUnit::TimeNs},
+    {"redis_time.p95",         "Redis time p95",         AssertUnit::TimeNs,  false, false, false, AssertUnit::TimeNs},
+    {"redis_time.max",         "Redis time max",         AssertUnit::TimeNs,  false, false, false, AssertUnit::TimeNs},
+    {"error_rate",             "Error rate",             AssertUnit::Percent, false, false, false, AssertUnit::Percent},
+
     // Compare-pair metrics (require --compare)
     {"duration.delta",         "Duration delta",         AssertUnit::TimeNs,  true,  true,  false, AssertUnit::TimeNs},
     {"duration.regression_pct","Duration",               AssertUnit::Percent, true,  true,  true,  AssertUnit::TimeNs},
+    {"duration.p50.delta",     "Duration p50 delta",     AssertUnit::TimeNs,  true,  true,  false, AssertUnit::TimeNs},
+    {"duration.p50.regression_pct", "Duration p50",      AssertUnit::Percent, true,  true,  true,  AssertUnit::TimeNs},
+    {"duration.p95.delta",     "Duration p95 delta",     AssertUnit::TimeNs,  true,  true,  false, AssertUnit::TimeNs},
+    {"duration.p95.regression_pct", "Duration p95",      AssertUnit::Percent, true,  true,  true,  AssertUnit::TimeNs},
+    {"duration.p99.delta",     "Duration p99 delta",     AssertUnit::TimeNs,  true,  true,  false, AssertUnit::TimeNs},
+    {"duration.p99.regression_pct", "Duration p99",      AssertUnit::Percent, true,  true,  true,  AssertUnit::TimeNs},
+    {"duration.max.delta",     "Duration max delta",     AssertUnit::TimeNs,  true,  true,  false, AssertUnit::TimeNs},
+    {"duration.max.regression_pct", "Duration max",      AssertUnit::Percent, true,  true,  true,  AssertUnit::TimeNs},
     {"peak_memory.delta",      "Peak memory",            AssertUnit::Bytes,   true,  true,  false, AssertUnit::Bytes},
     {"peak_memory.regression_pct", "Peak memory %",      AssertUnit::Percent, true,  true,  true,  AssertUnit::Bytes},
+    {"peak_memory.p50.delta",  "Peak memory p50",        AssertUnit::Bytes,   true,  true,  false, AssertUnit::Bytes},
+    {"peak_memory.p95.delta",  "Peak memory p95",        AssertUnit::Bytes,   true,  true,  false, AssertUnit::Bytes},
+    {"peak_memory.p95.regression_pct", "Peak memory p95 %", AssertUnit::Percent, true, true, true, AssertUnit::Bytes},
+    {"peak_memory.max.delta",  "Peak memory max",        AssertUnit::Bytes,   true,  true,  false, AssertUnit::Bytes},
+    {"peak_memory.max.regression_pct", "Peak memory max %", AssertUnit::Percent, true, true, true, AssertUnit::Bytes},
     {"net_memory.delta",       "Net memory",             AssertUnit::Bytes,   true,  true,  false, AssertUnit::Bytes},
+    {"net_memory.p50.delta",   "Net memory p50",         AssertUnit::Bytes,   true,  true,  false, AssertUnit::Bytes},
+    {"net_memory.p95.delta",   "Net memory p95",         AssertUnit::Bytes,   true,  true,  false, AssertUnit::Bytes},
+    {"net_memory.max.delta",   "Net memory max",         AssertUnit::Bytes,   true,  true,  false, AssertUnit::Bytes},
     {"calls.delta",            "Calls delta",            AssertUnit::Count,   true,  true,  false, AssertUnit::Count},
     {"queries.delta",          "SQL queries delta",      AssertUnit::Count,   true,  true,  false, AssertUnit::Count},
+    {"queries.p50.delta",      "SQL queries p50 delta",  AssertUnit::Count,   true,  true,  false, AssertUnit::Count},
+    {"queries.p95.delta",      "SQL queries p95 delta",  AssertUnit::Count,   true,  true,  false, AssertUnit::Count},
+    {"queries.max.delta",      "SQL queries max delta",  AssertUnit::Count,   true,  true,  false, AssertUnit::Count},
     {"sql_time.delta",         "SQL time delta",         AssertUnit::TimeNs,  true,  true,  false, AssertUnit::TimeNs},
+    {"sql_time.p50.delta",     "SQL time p50 delta",     AssertUnit::TimeNs,  true,  true,  false, AssertUnit::TimeNs},
+    {"sql_time.p95.delta",     "SQL time p95 delta",     AssertUnit::TimeNs,  true,  true,  false, AssertUnit::TimeNs},
+    {"sql_time.max.delta",     "SQL time max delta",     AssertUnit::TimeNs,  true,  true,  false, AssertUnit::TimeNs},
     {"new_n_plus_one",         "New N+1",                AssertUnit::Count,   true,  false, false, AssertUnit::Count},
     {"sql_errors.delta",       "SQL errors delta",       AssertUnit::Count,   true,  true,  false, AssertUnit::Count},
     {"new_sql_errors",         "New SQL errors",         AssertUnit::Count,   true,  false, false, AssertUnit::Count},
     {"http_requests.delta",    "HTTP requests delta",    AssertUnit::Count,   true,  true,  false, AssertUnit::Count},
     {"http_wall.delta",        "HTTP wall delta",        AssertUnit::TimeNs,  true,  true,  false, AssertUnit::TimeNs},
+    {"http_wall.p50.delta",    "HTTP wall p50 delta",    AssertUnit::TimeNs,  true,  true,  false, AssertUnit::TimeNs},
+    {"http_wall.p95.delta",    "HTTP wall p95 delta",    AssertUnit::TimeNs,  true,  true,  false, AssertUnit::TimeNs},
+    {"http_wall.max.delta",    "HTTP wall max delta",    AssertUnit::TimeNs,  true,  true,  false, AssertUnit::TimeNs},
     {"http_errors.delta",      "HTTP errors delta",      AssertUnit::Count,   true,  true,  false, AssertUnit::Count},
     {"new_http_errors",        "New HTTP errors",        AssertUnit::Count,   true,  false, false, AssertUnit::Count},
     {"new_http_repeated",      "New repeated HTTP",      AssertUnit::Count,   true,  false, false, AssertUnit::Count},
     {"redis_commands.delta",   "Redis commands delta",   AssertUnit::Count,   true,  true,  false, AssertUnit::Count},
     {"redis_time.delta",       "Redis time delta",       AssertUnit::TimeNs,  true,  true,  false, AssertUnit::TimeNs},
+    {"redis_time.p50.delta",   "Redis time p50 delta",   AssertUnit::TimeNs,  true,  true,  false, AssertUnit::TimeNs},
+    {"redis_time.p95.delta",   "Redis time p95 delta",   AssertUnit::TimeNs,  true,  true,  false, AssertUnit::TimeNs},
+    {"redis_time.max.delta",   "Redis time max delta",   AssertUnit::TimeNs,  true,  true,  false, AssertUnit::TimeNs},
     {"redis_errors.delta",     "Redis errors delta",     AssertUnit::Count,   true,  true,  false, AssertUnit::Count},
     {"new_redis_errors",       "New Redis errors",       AssertUnit::Count,   true,  false, false, AssertUnit::Count},
     {"new_redis_n_plus_one",   "New Redis N+1",          AssertUnit::Count,   true,  false, false, AssertUnit::Count},
     {"errors.delta",           "PHP errors delta",       AssertUnit::Count,   true,  true,  false, AssertUnit::Count},
     {"new_errors",             "New PHP errors",         AssertUnit::Count,   true,  false, false, AssertUnit::Count},
     {"new_uncaught_errors",    "New uncaught errors",    AssertUnit::Count,   true,  false, false, AssertUnit::Count},
+    {"error_rate.delta",       "Error rate delta",       AssertUnit::Percent, true,  true,  false, AssertUnit::Percent},
     {"new_insights",           "New insights",           AssertUnit::Count,   true,  false, false, AssertUnit::Count},
     {"regressed_insights",     "Regressed insights",     AssertUnit::Count,   true,  false, false, AssertUnit::Count},
     {"new_critical_insights",  "New critical insights",  AssertUnit::Count,   true,  false, false, AssertUnit::Count},
@@ -442,10 +504,8 @@ constexpr MetricSpec kMetricSpecs[] = {
 
 const MetricSpec* lookup_metric(std::string_view raw_name) {
     std::string lower = to_lower_ascii(raw_name);
-    if (lower == "http_time") {
-        lower = "http_wall";
-    } else if (lower == "http_time.delta") {
-        lower = "http_wall.delta";
+    if (lower.starts_with("http_time")) {
+        lower.replace(0, 9, "http_wall");
     }
     for (const auto& spec : kMetricSpecs) {
         if (spec.canonical == lower) {
@@ -763,11 +823,70 @@ int64_t signed_diff_u64(uint64_t a, uint64_t b) noexcept {
     return -static_cast<int64_t>(d > kMax ? kMax : d);
 }
 
-MetricEval extract_single_metric(std::string_view metric,
+// Strips a batch percentile suffix (.p50, .p95, .p99, .max) for 1-trace evaluation,
+// where every percentile equals the single observed value.
+std::string strip_percentile_suffix(std::string_view metric) {
+    for (std::string_view suf : {".p50", ".p95", ".p99", ".max"}) {
+        if (metric.size() > suf.size() && metric.ends_with(suf)) {
+            return std::string(metric.substr(0, metric.size() - suf.size()));
+        }
+        const std::string mid_delta = std::string(suf) + ".delta";
+        if (metric.size() > mid_delta.size() && metric.ends_with(mid_delta)) {
+            return std::string(metric.substr(0, metric.size() - mid_delta.size())) + ".delta";
+        }
+        const std::string mid_pct = std::string(suf) + ".regression_pct";
+        if (metric.size() > mid_pct.size() && metric.ends_with(mid_pct)) {
+            return std::string(metric.substr(0, metric.size() - mid_pct.size())) + ".regression_pct";
+        }
+    }
+    return std::string(metric);
+}
+
+bool single_trace_has_any_error(const TraceData& tr, const AnalysisResult& an) noexcept {
+    if (count_active_errors(an.error_analysis) > 0 || count_uncaught_or_fatal_errors(tr) > 0) {
+        return true;
+    }
+    for (const auto& g : an.query_analysis.groups) {
+        if (g.error_count > 0) return true;
+    }
+    if (an.http_analysis.error_count > 0 || an.redis_analysis.error_count > 0) {
+        return true;
+    }
+    return false;
+}
+
+MetricEval extract_single_metric(std::string_view raw_metric,
                                  const TraceData& tr,
                                  const AnalysisResult& an,
                                  const DiagnosisResult& dg) {
+    const std::string stripped = strip_percentile_suffix(raw_metric);
+    const std::string_view metric = stripped;
     MetricEval m;
+    if (metric == "error_rate") {
+        if (is_observer_only(tr)) {
+            m.available = false;
+            m.reason = "trace ran in observer_only mode (instrumentation disabled)";
+            return m;
+        }
+        const bool has_err = single_trace_has_any_error(tr, an);
+        const bool incomplete_coverage = !has_err && !version_supports(tr, kTraceFormatVersionV6);
+        const bool any_io_trunc =
+            has_trace_flag(tr, TraceFlags::QueriesTruncated) ||
+            has_trace_flag(tr, TraceFlags::HttpTruncated) ||
+            has_trace_flag(tr, TraceFlags::ErrorsTruncated) ||
+            has_trace_flag(tr, TraceFlags::RedisTruncated);
+        m.available = true;
+        m.lower_bounded = true;
+        set_exact_i64(m, has_err ? 100 : 0);
+        if (incomplete_coverage) {
+            m.truncated = true;
+            m.reason = "error_rate needs complete error and I/O capture (v6+)";
+        } else if (any_io_trunc) {
+            m.truncated = true;
+            m.reason = "error/IO domain was truncated in trace";
+        }
+        return m;
+    }
     if (metric == "duration") {
         m.available = true;
         set_exact_u64(m, tr.header.duration_ns);
@@ -969,14 +1088,30 @@ int64_t guaranteed_increase(const Rows& rows, Key key, Delta delta) {
     return total;
 }
 
-MetricEval extract_compare_metric(std::string_view metric,
+MetricEval extract_compare_metric(std::string_view raw_metric,
                                   const TraceData& base_tr,
                                   const AnalysisResult& base_an,
                                   const TraceData& target_tr,
                                   const AnalysisResult& target_an,
                                   const DiagnosisResult& target_dg,
                                   const CompareResult& cmp) {
+    const std::string stripped = strip_percentile_suffix(raw_metric);
+    const std::string_view metric = stripped;
     MetricEval m;
+    if (metric == "error_rate.delta") {
+        const auto base_rate = extract_single_metric("error_rate", base_tr, base_an, target_dg);
+        const auto target_rate = extract_single_metric("error_rate", target_tr, target_an, target_dg);
+        if (!base_rate.available) return base_rate;
+        if (!target_rate.available) return target_rate;
+        m.available = true;
+        m.lower_bounded = !base_rate.truncated;
+        set_exact_i64(m, target_rate.exact_num - base_rate.exact_num);
+        m.truncated = base_rate.truncated || target_rate.truncated;
+        if (m.truncated) {
+            m.reason = base_rate.truncated ? "base: " + base_rate.reason : "target: " + target_rate.reason;
+        }
+        return m;
+    }
     if (metric == "duration.delta") {
         m.available = true;
         set_exact_i64(m, cmp.delta_duration_ns);
@@ -1454,6 +1589,27 @@ const char* assertion_status_str(AssertionStatus status) noexcept {
     return "inconclusive";
 }
 
+int cmp_exact_rational(int64_t an, int64_t ad, int64_t bn, int64_t bd) noexcept {
+    return cmp_rational(an, ad, bn, bd);
+}
+
+bool eval_assert_op(int cmp, AssertOp op) noexcept {
+    return eval_op(cmp, op);
+}
+
+std::string format_assert_value(double val, AssertUnit unit, bool signed_delta) {
+    return fmt_value(val, unit, signed_delta);
+}
+
+bool metric_uses_signed_display(std::string_view canonical_metric) noexcept {
+    const MetricSpec* spec = lookup_metric(canonical_metric);
+    return spec != nullptr && spec->signed_display;
+}
+
+void append_json_exact_number(std::string& out, double v) {
+    append_json_exact_double(out, v);
+}
+
 bool parse_assertion_rule(std::string_view expr, AssertionRule& out, std::string& error_out) {
     out = AssertionRule{};
     error_out.clear();
@@ -1589,6 +1745,24 @@ bool parse_assertion_rule(std::string_view expr, AssertionRule& out, std::string
     return true;
 }
 
+std::string canonical_trace_endpoint(std::string_view method, std::string_view uri) {
+    std::string out;
+    out.reserve(method.size() + 1 + uri.size());
+    for (char c : method) {
+        out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+    }
+    std::string_view path = uri;
+    const size_t qpos = path.find_first_of("?#");
+    if (qpos != std::string_view::npos) {
+        path = path.substr(0, qpos);
+    }
+    if (!out.empty() && !path.empty()) {
+        out.push_back(' ');
+    }
+    out.append(path);
+    return out;
+}
+
 AssertionReport evaluate_assertions_single(const TraceData& trace,
                                            const AnalysisResult& analysis,
                                            const DiagnosisResult& diagnosis,
@@ -1597,6 +1771,7 @@ AssertionReport evaluate_assertions_single(const TraceData& trace,
     AssertionReport report;
     report.is_compare = false;
     report.target_label = std::string(target_label);
+    report.target_endpoint = canonical_trace_endpoint(trace.method, trace.uri);
     report.results.reserve(rules.size());
 
     for (const auto& rule : rules) {
@@ -1623,12 +1798,34 @@ AssertionReport evaluate_assertions_compare(const TraceData& base_trace,
                                             const CompareResult& compare,
                                             const std::vector<AssertionRule>& rules,
                                             std::string_view base_label,
-                                            std::string_view target_label) {
+                                            std::string_view target_label,
+                                            bool allow_endpoint_mismatch) {
     AssertionReport report;
     report.is_compare = true;
     report.base_label = std::string(base_label);
     report.target_label = std::string(target_label);
+    report.base_endpoint = canonical_trace_endpoint(base_trace.method, base_trace.uri);
+    report.target_endpoint = canonical_trace_endpoint(target_trace.method, target_trace.uri);
     report.results.reserve(rules.size());
+
+    const bool endpoint_mismatch =
+        !allow_endpoint_mismatch &&
+        !report.base_endpoint.empty() && !report.target_endpoint.empty() &&
+        report.base_endpoint != report.target_endpoint;
+
+    if (endpoint_mismatch) {
+        const std::string mismatch_reason =
+            "endpoint mismatch: base '" + report.base_endpoint + "' vs target '" +
+            report.target_endpoint + "' (pass --allow-endpoint-mismatch to override)";
+        for (const auto& rule : rules) {
+            const MetricSpec* spec = lookup_metric(rule.metric);
+            MetricEval ev;
+            ev.available = false;
+            ev.reason = mismatch_reason;
+            tally_outcome(report, finalize_outcome(rule, spec, ev));
+        }
+        return report;
+    }
 
     for (const auto& rule : rules) {
         const MetricSpec* spec = lookup_metric(rule.metric);
@@ -1646,12 +1843,60 @@ std::string format_assertion_report_text(const AssertionReport& report) {
     if (report.is_compare && (!report.base_label.empty() || !report.target_label.empty())) {
         out.append("Base:   ");
         out.append(report.base_label);
+        if (!report.base_endpoint.empty()) {
+            out.append(" [");
+            out.append(report.base_endpoint);
+            out.push_back(']');
+        }
+        if (report.base_samples > 0) {
+            out.append(" (");
+            out.append(fmt_i64(report.base_samples));
+            out.append(" samples");
+            if (report.warmup_trimmed > 0) {
+                out.append(", ");
+                out.append(fmt_i64(report.warmup_trimmed));
+                out.append(" warmup trimmed");
+            }
+            out.push_back(')');
+        }
         out.append("\nTarget: ");
         out.append(report.target_label);
+        if (!report.target_endpoint.empty()) {
+            out.append(" [");
+            out.append(report.target_endpoint);
+            out.push_back(']');
+        }
+        if (report.target_samples > 0) {
+            out.append(" (");
+            out.append(fmt_i64(report.target_samples));
+            out.append(" samples");
+            if (report.warmup_trimmed > 0) {
+                out.append(", ");
+                out.append(fmt_i64(report.warmup_trimmed));
+                out.append(" warmup trimmed");
+            }
+            out.push_back(')');
+        }
         out.append("\n");
     } else if (!report.target_label.empty()) {
-        out.append("Trace:  ");
+        out.append(report.target_samples > 0 ? "Batch:  " : "Trace:  ");
         out.append(report.target_label);
+        if (!report.target_endpoint.empty()) {
+            out.append(" [");
+            out.append(report.target_endpoint);
+            out.push_back(']');
+        }
+        if (report.target_samples > 0) {
+            out.append(" (");
+            out.append(fmt_i64(report.target_samples));
+            out.append(" samples");
+            if (report.warmup_trimmed > 0) {
+                out.append(", ");
+                out.append(fmt_i64(report.warmup_trimmed));
+                out.append(" warmup trimmed");
+            }
+            out.push_back(')');
+        }
         out.append("\n");
     }
     out.push_back('\n');
@@ -1741,13 +1986,61 @@ std::string format_assertion_report_markdown(const AssertionReport& report) {
     if (report.is_compare && (!report.base_label.empty() || !report.target_label.empty())) {
         out.append("- **Base**: `");
         out.append(esc_md(report.base_label));
-        out.append("`\n- **Target**: `");
+        out.push_back('`');
+        if (!report.base_endpoint.empty()) {
+            out.append(" (`");
+            out.append(esc_md(report.base_endpoint));
+            out.append("`)");
+        }
+        if (report.base_samples > 0) {
+            out.append(" — ");
+            out.append(fmt_i64(report.base_samples));
+            out.append(" samples");
+            if (report.warmup_trimmed > 0) {
+                out.append(", ");
+                out.append(fmt_i64(report.warmup_trimmed));
+                out.append(" warmup trimmed");
+            }
+        }
+        out.append("\n- **Target**: `");
         out.append(esc_md(report.target_label));
-        out.append("`\n\n");
+        out.push_back('`');
+        if (!report.target_endpoint.empty()) {
+            out.append(" (`");
+            out.append(esc_md(report.target_endpoint));
+            out.append("`)");
+        }
+        if (report.target_samples > 0) {
+            out.append(" — ");
+            out.append(fmt_i64(report.target_samples));
+            out.append(" samples");
+            if (report.warmup_trimmed > 0) {
+                out.append(", ");
+                out.append(fmt_i64(report.warmup_trimmed));
+                out.append(" warmup trimmed");
+            }
+        }
+        out.append("\n\n");
     } else if (!report.target_label.empty()) {
-        out.append("- **Trace**: `");
+        out.append(report.target_samples > 0 ? "- **Batch**: `" : "- **Trace**: `");
         out.append(esc_md(report.target_label));
-        out.append("`\n\n");
+        out.push_back('`');
+        if (!report.target_endpoint.empty()) {
+            out.append(" (`");
+            out.append(esc_md(report.target_endpoint));
+            out.append("`)");
+        }
+        if (report.target_samples > 0) {
+            out.append(" — ");
+            out.append(fmt_i64(report.target_samples));
+            out.append(" samples");
+            if (report.warmup_trimmed > 0) {
+                out.append(", ");
+                out.append(fmt_i64(report.warmup_trimmed));
+                out.append(" warmup trimmed");
+            }
+        }
+        out.append("\n\n");
     }
 
     out.append("| Status | Metric | Actual | Threshold | Note |\n");
@@ -1822,6 +2115,14 @@ std::string assertion_report_to_json(const AssertionReport& report, bool pretty)
         append_json_string(out, report.base_label);
         out.push_back(',');
         out.append(nl);
+        if (!report.base_endpoint.empty()) {
+            out.append(ind1);
+            out.append("\"base_endpoint\":");
+            out.append(sp);
+            append_json_string(out, report.base_endpoint);
+            out.push_back(',');
+            out.append(nl);
+        }
     }
 
     out.append(ind1);
@@ -1830,6 +2131,35 @@ std::string assertion_report_to_json(const AssertionReport& report, bool pretty)
     append_json_string(out, report.target_label);
     out.push_back(',');
     out.append(nl);
+    if (!report.target_endpoint.empty()) {
+        out.append(ind1);
+        out.append("\"target_endpoint\":");
+        out.append(sp);
+        append_json_string(out, report.target_endpoint);
+        out.push_back(',');
+        out.append(nl);
+    }
+
+    if (report.target_samples > 0 || report.base_samples > 0 || report.warmup_trimmed > 0) {
+        out.append(ind1);
+        out.append("\"batch\":");
+        out.append(sp);
+        out.push_back('{');
+        if (report.is_compare) {
+            out.append("\"base_samples\":");
+            out.append(sp);
+            out.append(fmt_i64(report.base_samples));
+            out.push_back(',');
+        }
+        out.append("\"target_samples\":");
+        out.append(sp);
+        out.append(fmt_i64(report.target_samples));
+        out.append(",\"warmup_trimmed\":");
+        out.append(sp);
+        out.append(fmt_i64(report.warmup_trimmed));
+        out.append("},");
+        out.append(nl);
+    }
 
     out.append(ind1);
     out.append("\"summary\":");

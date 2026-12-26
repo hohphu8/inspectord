@@ -1,6 +1,8 @@
 add_library(inspector_core STATIC
     src/analyzer.cpp
     src/assert_engine.cpp
+    src/batch_engine.cpp
+    src/budget_config.cpp
     src/compare.cpp
     src/diagnosis.cpp
     src/error_analyzer.cpp

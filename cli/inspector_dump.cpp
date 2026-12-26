@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <charconv>
 #include <cinttypes>
 #include <cstdio>
 #include <limits>
@@ -8,6 +9,8 @@
 
 #include "inspector/analyzer.hpp"
 #include "inspector/assert_engine.hpp"
+#include "inspector/batch_engine.hpp"
+#include "inspector/budget_config.hpp"
 #include "inspector/compare.hpp"
 #include "inspector/diagnosis.hpp"
 #include "inspector/event.hpp"
@@ -1297,7 +1300,7 @@ void print_redis(const inspector::TraceData& data, const inspector::AnalysisResu
 void print_usage(FILE* stream, const char* prog) {
     std::fprintf(
         stream,
-        "Usage: %s <trace.itrace> [--summary] [--tree] [--hotspots] [--sort-mem] [--queries] [--http] [--errors] [--redis] [--insights] [--json] [--events] [--chrome-trace <out.json>] [--compare <target.itrace>] [--assert <expr>]... [--format text|json|markdown] [--allow-inconclusive]\n",
+        "Usage: %s <trace.itrace|trace_dir> [--summary] [--tree] [--hotspots] [--sort-mem] [--queries] [--http] [--errors] [--redis] [--insights] [--json] [--events] [--chrome-trace <out.json>] [--compare <target.itrace|target_dir>] [--assert <expr>]... [--config <budgets.yml>] [--warmup <N>] [--route <pattern>] [--format text|json|markdown] [--allow-inconclusive] [--allow-endpoint-mismatch]\n",
         prog);
 }
 
@@ -1305,8 +1308,23 @@ bool is_known_option(std::string_view arg) noexcept {
     return arg == "--summary" || arg == "--tree" || arg == "--hotspots" || arg == "--sort-mem" ||
            arg == "--queries" || arg == "--http" || arg == "--errors" || arg == "--redis" ||
            arg == "--insights" || arg == "--json" || arg == "--events" || arg == "--chrome-trace" ||
-           arg == "--compare" || arg == "--assert" || arg == "--format" ||
-           arg == "--allow-inconclusive" || arg == "--help" || arg == "-h";
+           arg == "--compare" || arg == "--assert" || arg == "--config" || arg == "--budgets" ||
+           arg == "--warmup" || arg == "--route" || arg == "--format" ||
+           arg == "--allow-inconclusive" || arg == "--allow-endpoint-mismatch" ||
+           arg == "--help" || arg == "-h";
+}
+
+bool parse_nonneg_u32(std::string_view s, uint32_t& out) noexcept {
+    if (s.empty() || s.front() == '-' || s.front() == '+') {
+        return false;
+    }
+    uint32_t v = 0;
+    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc{} || ptr != s.data() + s.size()) {
+        return false;
+    }
+    out = v;
+    return true;
 }
 
 bool write_all_stdout(std::string_view text, bool trailing_newline) {
@@ -1331,19 +1349,20 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Pre-scan to detect whether --assert is present anywhere on the command line so that
-    // parse/CLI/I/O errors in assertion mode consistently return exit code 3.
-    bool has_assert_flag = false;
+    // Pre-scan to detect gate mode (--assert / --config / --budgets) so that
+    // parse/CLI/config/I/O errors consistently return exit code 3.
+    bool has_gate_flag = false;
     for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--assert") {
-            has_assert_flag = true;
+        const std::string_view a = argv[i];
+        if (a == "--assert" || a == "--config" || a == "--budgets" || a == "--allow-endpoint-mismatch") {
+            has_gate_flag = true;
             break;
         }
     }
-    const int cli_err_code = has_assert_flag ? 3 : 1;
+    const int cli_err_code = has_gate_flag ? 3 : 1;
 
     if (is_known_option(path)) {
-        std::fprintf(stderr, "Error: first argument must be a trace file path, got option '%s'\n",
+        std::fprintf(stderr, "Error: first argument must be a trace file or directory, got option '%s'\n",
                      argv[1]);
         print_usage(stderr, argv[0]);
         return cli_err_code;
@@ -1361,8 +1380,13 @@ int main(int argc, char** argv) {
     bool json_output = false;
     bool show_events = false;
     bool allow_inconclusive = false;
+    bool allow_endpoint_mismatch = false;
+    bool has_warmup = false;
+    uint32_t warmup_val = 0;
     const char* chrome_trace_path = nullptr;
     const char* compare_path = nullptr;
+    const char* config_path = nullptr;
+    const char* route_filter = nullptr;
     std::string_view format_opt;
     std::vector<std::string> assert_exprs;
 
@@ -1393,6 +1417,8 @@ int main(int argc, char** argv) {
             show_events = true;
         } else if (arg == "--allow-inconclusive") {
             allow_inconclusive = true;
+        } else if (arg == "--allow-endpoint-mismatch") {
+            allow_endpoint_mismatch = true;
         } else if (arg == "--chrome-trace") {
             if (i + 1 >= argc || argv[i + 1][0] == '\0' || is_known_option(argv[i + 1])) {
                 std::fprintf(stderr, "Error: --chrome-trace requires an output file path\n");
@@ -1405,7 +1431,7 @@ int main(int argc, char** argv) {
                 return cli_err_code;
             }
             if (i + 1 >= argc || argv[i + 1][0] == '\0' || is_known_option(argv[i + 1])) {
-                std::fprintf(stderr, "Error: --compare requires a target trace file path\n");
+                std::fprintf(stderr, "Error: --compare requires a target trace file or directory\n");
                 return cli_err_code;
             }
             compare_path = argv[++i];
@@ -1415,7 +1441,52 @@ int main(int argc, char** argv) {
                 return 3;
             }
             assert_exprs.emplace_back(argv[++i]);
+        } else if (arg == "--config" || arg == "--budgets") {
+            if (config_path != nullptr) {
+                std::fprintf(stderr, "Error: --config/--budgets may only be specified once\n");
+                return 3;
+            }
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || is_known_option(argv[i + 1])) {
+                std::fprintf(stderr, "Error: %s requires a YAML config file path\n", argv[i]);
+                return 3;
+            }
+            config_path = argv[++i];
+        } else if (arg == "--warmup") {
+            if (has_warmup) {
+                std::fprintf(stderr, "Error: --warmup may only be specified once\n");
+                return cli_err_code;
+            }
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || is_known_option(argv[i + 1])) {
+                std::fprintf(stderr, "Error: --warmup requires a non-negative integer\n");
+                return cli_err_code;
+            }
+            if (!parse_nonneg_u32(argv[i + 1], warmup_val)) {
+                std::fprintf(stderr, "Error: invalid --warmup value '%s' (expected non-negative integer)\n",
+                             argv[i + 1]);
+                return cli_err_code;
+            }
+            has_warmup = true;
+            ++i;
+        } else if (arg == "--route") {
+            if (route_filter != nullptr) {
+                std::fprintf(stderr, "Error: --route may only be specified once\n");
+                return cli_err_code;
+            }
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || is_known_option(argv[i + 1])) {
+                std::fprintf(stderr, "Error: --route requires a route pattern (e.g. 'GET /api/posts')\n");
+                return cli_err_code;
+            }
+            route_filter = argv[++i];
+            std::string rm, ru, rerr;
+            if (!inspector::parse_route_pattern(route_filter, rm, ru, rerr)) {
+                std::fprintf(stderr, "Error: invalid --route '%s': %s\n", route_filter, rerr.c_str());
+                return cli_err_code;
+            }
         } else if (arg == "--format") {
+            if (!format_opt.empty()) {
+                std::fprintf(stderr, "Error: --format may only be specified once\n");
+                return cli_err_code;
+            }
             if (i + 1 >= argc || argv[i + 1][0] == '\0' || is_known_option(argv[i + 1])) {
                 std::fprintf(stderr, "Error: --format requires one of: text, json, markdown\n");
                 return cli_err_code;
@@ -1435,13 +1506,27 @@ int main(int argc, char** argv) {
     }
 
     const bool has_assertions = !assert_exprs.empty();
+    const bool has_config = (config_path != nullptr);
+    const bool gate_mode = has_assertions || has_config;
 
-    if (!format_opt.empty() && !has_assertions) {
-        std::fprintf(stderr, "Error: --format is currently supported only with --assert\n");
+    if (!format_opt.empty() && !gate_mode) {
+        std::fprintf(stderr, "Error: --format is currently supported only with --assert or --config\n");
         return 1;
     }
-    if (allow_inconclusive && !has_assertions) {
-        std::fprintf(stderr, "Error: --allow-inconclusive requires at least one --assert rule\n");
+    if (allow_inconclusive && !gate_mode) {
+        std::fprintf(stderr, "Error: --allow-inconclusive requires --assert or --config\n");
+        return 1;
+    }
+    if (allow_endpoint_mismatch && (!gate_mode || compare_path == nullptr)) {
+        std::fprintf(stderr, "Error: --allow-endpoint-mismatch requires --compare with --assert or --config\n");
+        return cli_err_code;
+    }
+    if (has_warmup && !gate_mode) {
+        std::fprintf(stderr, "Error: --warmup requires --assert or --config\n");
+        return 1;
+    }
+    if (route_filter != nullptr && !gate_mode) {
+        std::fprintf(stderr, "Error: --route requires --assert or --config\n");
         return 1;
     }
     if (json_output && !format_opt.empty() && format_opt != "json") {
@@ -1450,12 +1535,12 @@ int main(int argc, char** argv) {
         return cli_err_code;
     }
 
-    if (has_assertions) {
+    if (gate_mode) {
         if (show_summary || show_tree || show_hotspots || sort_mem || show_queries || show_http ||
             show_errors || show_redis || show_insights || show_events ||
             chrome_trace_path != nullptr) {
             std::fprintf(stderr,
-                         "Error: --assert cannot be combined with display/export flags (only --compare, --format, --json, --allow-inconclusive)\n");
+                         "Error: --assert/--config cannot be combined with display/export flags (only --compare, --warmup, --route, --format, --json, --allow-inconclusive)\n");
             return 3;
         }
 
@@ -1472,35 +1557,121 @@ int main(int argc, char** argv) {
             rules.push_back(std::move(rule));
         }
 
-        inspector::TraceData data;
-        if (!inspector::read_trace_file(path, data)) {
-            std::fprintf(stderr, "Failed to read trace file: %s\n", argv[1]);
+        const bool out_json = json_output || format_opt == "json";
+        const bool out_md = format_opt == "markdown";
+
+        if (has_config) {
+            inspector::BudgetConfig cfg;
+            std::string cfg_err;
+            if (!inspector::load_budget_file(config_path, cfg, cfg_err)) {
+                std::fprintf(stderr, "Error: invalid budget config '%s': %s\n",
+                             config_path, cfg_err.c_str());
+                return 3;
+            }
+            if (cfg.routes.empty() && cfg.default_assertions.empty() &&
+                cfg.default_compare_assertions.empty() && rules.empty()) {
+                std::fprintf(stderr, "Error: budget config '%s' defines no routes or assertions\n",
+                             config_path);
+                return 3;
+            }
+
+            std::vector<inspector::LoadedTrace> primary_traces;
+            bool primary_is_dir = false;
+            std::string load_err;
+            if (!inspector::load_trace_batch(path, primary_traces, primary_is_dir, load_err)) {
+                std::fprintf(stderr, "Error: %s\n", load_err.c_str());
+                return 3;
+            }
+            (void)primary_is_dir;
+
+            inspector::BudgetReport report;
+            const std::string_view rf = (route_filter != nullptr) ? std::string_view(route_filter) : "";
+            if (compare_path != nullptr) {
+                std::vector<inspector::LoadedTrace> target_traces;
+                bool target_is_dir = false;
+                if (!inspector::load_trace_batch(compare_path, target_traces, target_is_dir, load_err)) {
+                    std::fprintf(stderr, "Error: %s\n", load_err.c_str());
+                    return 3;
+                }
+                (void)target_is_dir;
+                report = inspector::evaluate_budget_compare(
+                    cfg, primary_traces, target_traces, rules, has_warmup, warmup_val, rf,
+                    config_path, path, compare_path, allow_endpoint_mismatch);
+            } else {
+                report = inspector::evaluate_budget_single(
+                    cfg, primary_traces, rules, has_warmup, warmup_val, rf, config_path, path);
+            }
+
+            if (report.passed == 0 && report.failed == 0 && report.inconclusive == 0) {
+                std::fprintf(stderr, "Error: no applicable budget rules (check --compare and route selection)\n");
+                return 3;
+            }
+            std::string rendered;
+            bool need_nl = false;
+            if (out_json) {
+                rendered = inspector::budget_report_to_json(report, true);
+                need_nl = true;
+            } else if (out_md) {
+                rendered = inspector::format_budget_report_markdown(report);
+                need_nl = false;
+            } else {
+                rendered = inspector::format_budget_report_text(report);
+                need_nl = false;
+            }
+            if (!write_all_stdout(rendered, need_nl)) {
+                std::fprintf(stderr, "Error: failed to write budget report to stdout\n");
+                return 3;
+            }
+            return report.exit_code(allow_inconclusive || cfg.allow_inconclusive);
+        }
+
+        // Assertion mode without --config: supports single trace OR directory batch.
+        std::vector<inspector::LoadedTrace> primary_traces;
+        bool primary_is_dir = false;
+        std::string load_err;
+        if (!inspector::load_trace_batch(path, primary_traces, primary_is_dir, load_err)) {
+            std::fprintf(stderr, "Failed to read trace: %s\n", load_err.c_str());
             return 3;
         }
-        const inspector::AnalysisResult analysis = inspector::analyze_trace(data);
 
         inspector::AssertionReport report;
         if (compare_path != nullptr) {
-            inspector::TraceData target_data;
-            if (!inspector::read_trace_file(compare_path, target_data)) {
-                std::fprintf(stderr, "Failed to read target trace file: %s\n", compare_path);
+            std::vector<inspector::LoadedTrace> target_traces;
+            bool target_is_dir = false;
+            if (!inspector::load_trace_batch(compare_path, target_traces, target_is_dir, load_err)) {
+                std::fprintf(stderr, "Failed to read target trace: %s\n", load_err.c_str());
                 return 3;
             }
-            const inspector::AnalysisResult target_analysis = inspector::analyze_trace(target_data);
-            const inspector::DiagnosisResult target_diag =
-                inspector::diagnose_trace(target_data, target_analysis);
-            const inspector::CompareResult cmp =
-                inspector::compare_traces(data, analysis, target_data, target_analysis);
-            report = inspector::evaluate_assertions_compare(
-                data, analysis, target_data, target_analysis, target_diag, cmp, rules, path,
-                compare_path);
+            if (!primary_is_dir && !target_is_dir && !has_warmup && route_filter == nullptr) {
+                const inspector::CompareResult cmp = inspector::compare_traces(
+                    primary_traces[0].trace, primary_traces[0].analysis,
+                    target_traces[0].trace, target_traces[0].analysis);
+                report = inspector::evaluate_assertions_compare(
+                    primary_traces[0].trace, primary_traces[0].analysis,
+                    target_traces[0].trace, target_traces[0].analysis,
+                    target_traces[0].diagnosis, cmp, rules, path, compare_path,
+                    allow_endpoint_mismatch);
+            } else {
+                inspector::BatchEvalOptions opts;
+                opts.warmup = warmup_val;
+                if (route_filter != nullptr) opts.route_filter = route_filter;
+                opts.allow_endpoint_mismatch = allow_endpoint_mismatch;
+                report = inspector::evaluate_batch_compare(
+                    primary_traces, target_traces, rules, opts, path, compare_path);
+            }
         } else {
-            const inspector::DiagnosisResult diag = inspector::diagnose_trace(data, analysis);
-            report = inspector::evaluate_assertions_single(data, analysis, diag, rules, path);
+            if (!primary_is_dir && !has_warmup && route_filter == nullptr) {
+                report = inspector::evaluate_assertions_single(
+                    primary_traces[0].trace, primary_traces[0].analysis,
+                    primary_traces[0].diagnosis, rules, path);
+            } else {
+                inspector::BatchEvalOptions opts;
+                opts.warmup = warmup_val;
+                if (route_filter != nullptr) opts.route_filter = route_filter;
+                report = inspector::evaluate_batch_single(primary_traces, rules, opts, path);
+            }
         }
 
-        const bool out_json = json_output || format_opt == "json";
-        const bool out_md = format_opt == "markdown";
         std::string rendered;
         bool need_nl = false;
         if (out_json) {
@@ -1524,7 +1695,7 @@ int main(int argc, char** argv) {
     if (json_output) {
         if (!show_insights) {
             std::fprintf(stderr,
-                         "Error: --json is currently supported only with --insights or --assert\n");
+                         "Error: --json is currently supported only with --insights, --assert, or --config\n");
             return 1;
         }
         if (show_summary || show_tree || show_hotspots || sort_mem || show_queries || show_http ||

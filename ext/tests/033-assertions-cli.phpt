@@ -25,51 +25,50 @@ $baseDir = sys_get_temp_dir() . '/inspector_ck261_phpt_' . getmypid();
 $dirBase = $baseDir . '/base';
 $dirReg = $baseDir . '/reg';
 $dirNoMem = $baseDir . '/nomem';
+$dirEmpty = $baseDir . '/empty';
 @mkdir($dirBase, 0777, true);
 @mkdir($dirReg, 0777, true);
 @mkdir($dirNoMem, 0777, true);
+@mkdir($dirEmpty, 0777, true);
 
-$baseScript = $baseDir . '/base.php';
-file_put_contents($baseScript, <<<'PHP'
-<?php
-$pdo = new PDO('sqlite::memory:');
-$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-$pdo->exec('CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)');
-$pdo->exec("INSERT INTO items (name) VALUES ('a'), ('b'), ('c'), ('d'), ('e')");
-$rows = $pdo->query('SELECT id, name FROM items')->fetchAll(PDO::FETCH_ASSOC);
-$keep = str_repeat('x', 64 * 1024);
-echo count($rows) + strlen($keep) > 0 ? '' : '';
-PHP
-);
-
-$regScript = $baseDir . '/reg.php';
-file_put_contents($regScript, <<<'PHP'
+// Shared entry script so base and reg represent the same endpoint under comparison.
+$appScript = $baseDir . '/app.php';
+file_put_contents($appScript, <<<'PHP'
 <?php
 $pdo = new PDO('sqlite::memory:');
 $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
 $pdo->exec('CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)');
 $pdo->exec("INSERT INTO items (name) VALUES ('a'), ('b'), ('c'), ('d'), ('e')");
 
-// Introduce an N+1 query pattern and a SQL error plus extra memory retention.
-$stmt = $pdo->prepare('SELECT name FROM items WHERE id = ?');
-for ($i = 1; $i <= 5; $i++) {
-    $stmt->execute([$i]);
-    $stmt->fetch(PDO::FETCH_ASSOC);
+if (getenv('TEST_VARIANT') === 'reg') {
+    $stmt = $pdo->prepare('SELECT name FROM items WHERE id = ?');
+    for ($i = 1; $i <= 5; $i++) {
+        $stmt->execute([$i]);
+        $stmt->fetch(PDO::FETCH_ASSOC);
+    }
+    try {
+        $pdo->query('SELECT * FROM nonexistent_ck261_table');
+    } catch (Throwable $e) {
+    }
+    $keep = str_repeat('y', 4 * 1024 * 1024);
+    echo strlen($keep) > 0 ? '' : '';
+} else {
+    $rows = $pdo->query('SELECT id, name FROM items')->fetchAll(PDO::FETCH_ASSOC);
+    $keep = str_repeat('x', 64 * 1024);
+    echo count($rows) + strlen($keep) > 0 ? '' : '';
 }
-try {
-    $pdo->query('SELECT * FROM nonexistent_ck261_table');
-} catch (Throwable $e) {
-}
-$keep = str_repeat('y', 4 * 1024 * 1024);
-echo strlen($keep) > 0 ? '' : '';
 PHP
 );
 
-$runPhp = static function (string $script, string $traceDir, int $memEnabled) use ($extDir, $extPath): string {
+$emptyScript = $baseDir . '/empty.php';
+file_put_contents($emptyScript, "<?php\n");
+
+$runPhp = static function (string $script, string $traceDir, int $memEnabled, string $variant = 'base') use ($extDir, $extPath): string {
     $cmd = sprintf(
-        '%s -n -d extension=%s -d extension=%s -d extension=%s ' .
+        'TEST_VARIANT=%s %s -n -d extension=%s -d extension=%s -d extension=%s ' .
         '-d inspector.enabled=1 -d inspector.mode=always_on -d inspector.memory_enabled=%d ' .
         '-d inspector.trace_dir=%s %s 2>&1',
+        escapeshellarg($variant),
         escapeshellarg(PHP_BINARY),
         escapeshellarg($extDir . '/pdo.so'),
         escapeshellarg($extDir . '/pdo_sqlite.so'),
@@ -113,9 +112,10 @@ $runCli = static function (array $args) use ($cliBin): array {
 };
 
 try {
-    $baseTrace = $runPhp($baseScript, $dirBase, 1);
-    $regTrace = $runPhp($regScript, $dirReg, 1);
-    $noMemTrace = $runPhp($baseScript, $dirNoMem, 0);
+    $baseTrace = $runPhp($appScript, $dirBase, 1, 'base');
+    $regTrace = $runPhp($appScript, $dirReg, 1, 'reg');
+    $noMemTrace = $runPhp($appScript, $dirNoMem, 0, 'base');
+    $emptyTrace = $runPhp($emptyScript, $dirEmpty, 1, 'base');
 
     // 1. Single-trace PASS (exit 0)
     [$rc1, $out1, $err1] = $runCli([
@@ -145,7 +145,7 @@ try {
     echo 'compare_fail_status=' . ($j2['status'] ?? '') . "\n";
     echo 'compare_fail_counts=' . ($j2['summary']['passed'] ?? -1) . '/' . ($j2['summary']['failed'] ?? -1) . '/' . ($j2['summary']['inconclusive'] ?? -1) . "\n";
 
-    // 3. Markdown output format
+    // 3. Markdown output format includes both endpoints
     [$rc3, $out3, $err3] = $runCli([
         $baseTrace,
         '--compare', $regTrace,
@@ -156,8 +156,28 @@ try {
     echo "md_rc=$rc3\n";
     echo 'md_has_table=' . (str_contains($out3, '| Status | Metric | Actual | Threshold | Note |') ? 'yes' : 'no') . "\n";
     echo 'md_has_fail=' . (str_contains($out3, '| **FAIL** | New N+1 (`new_n_plus_one`)') ? 'yes' : 'no') . "\n";
+    echo 'md_has_endpoints=' . (str_contains($out3, '(`CLI ' . $appScript . '`)') ? 'yes' : 'no') . "\n";
 
-    // 4. INCONCLUSIVE (exit 2) when memory capture is disabled, and --allow-inconclusive (exit 0)
+    // 4. Endpoint mismatch guard: comparing app.php vs empty.php returns INCONCLUSIVE (exit 2)
+    //    unless --allow-endpoint-mismatch is passed.
+    [$rcMis, $outMis, $errMis] = $runCli([
+        $baseTrace,
+        '--compare', $emptyTrace,
+        '--assert', 'queries.delta <= 0',
+        '--format', 'markdown',
+    ]);
+    echo "mismatch_rc=$rcMis\n";
+    echo 'mismatch_has_endpoints=' . (str_contains($outMis, '(`CLI ' . $appScript . '`)') && str_contains($outMis, '(`CLI ' . $emptyScript . '`)') ? 'yes' : 'no') . "\n";
+
+    [$rcOv, $outOv, $errOv] = $runCli([
+        $baseTrace,
+        '--compare', $emptyTrace,
+        '--assert', 'queries.delta <= 0',
+        '--allow-endpoint-mismatch',
+    ]);
+    echo "mismatch_override_rc=$rcOv\n";
+
+    // 5. INCONCLUSIVE (exit 2) when memory capture is disabled, and --allow-inconclusive (exit 0)
     [$rc4, $out4, $err4] = $runCli([
         $noMemTrace,
         '--assert', 'net_memory <= 1MiB',
@@ -172,7 +192,7 @@ try {
     ]);
     echo "allow_incon_rc=$rc5\n";
 
-    // 5. Parse error and missing trace file in assertion mode -> exit 3
+    // 6. Parse error and missing trace file in assertion mode -> exit 3
     [$rc6, $out6, $err6] = $runCli([
         $baseTrace,
         '--assert', 'duration <= 10',
@@ -186,7 +206,7 @@ try {
     ]);
     echo "io_err_rc=$rc7\n";
 } finally {
-    foreach ([$dirBase, $dirReg, $dirNoMem] as $d) {
+    foreach ([$dirBase, $dirReg, $dirNoMem, $dirEmpty] as $d) {
         if (is_dir($d)) {
             foreach (glob($d . '/*') ?: [] as $f) {
                 @unlink($f);
@@ -194,8 +214,8 @@ try {
             @rmdir($d);
         }
     }
-    @unlink($baseScript);
-    @unlink($regScript);
+    @unlink($appScript);
+    @unlink($emptyScript);
     @rmdir($baseDir);
 }
 ?>
@@ -211,6 +231,10 @@ compare_fail_counts=1/3/0
 md_rc=1
 md_has_table=yes
 md_has_fail=yes
+md_has_endpoints=yes
+mismatch_rc=2
+mismatch_has_endpoints=yes
+mismatch_override_rc=0
 incon_rc=2
 incon_has_tag=yes
 allow_incon_rc=0

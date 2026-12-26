@@ -11,6 +11,8 @@
 
 #include "inspector/analyzer.hpp"
 #include "inspector/assert_engine.hpp"
+#include "inspector/batch_engine.hpp"
+#include "inspector/budget_config.hpp"
 #include "inspector/clock.hpp"
 #include "inspector/compare.hpp"
 #include "inspector/diagnosis.hpp"
@@ -5407,6 +5409,405 @@ void test_ck26_assertion_engine() {
     }
 }
 
+void test_ck26_2_batch_and_budgets() {
+    using namespace inspector;
+
+    // 1. YAML budget config parser: valid config + strict error rejection
+    {
+        const std::string yaml = R"(
+version: 1
+
+defaults:
+  warmup: 1
+  min_samples: 2
+  allow_inconclusive: false
+  max_uncaught_errors: 0
+  assertions:
+    - "n_plus_one == 0"
+  compare:
+    - "new_n_plus_one == 0"
+
+routes:
+  "GET /api/posts":
+    p50_duration: 50ms
+    p95_duration: 100ms
+    max_queries: 5
+    max_peak_memory: 32MiB
+    assertions:
+      - "sql_errors == 0"
+    compare:
+      - "duration.p95.regression_pct <= 10%, min_delta=5ms"
+      - "peak_memory.p95.delta <= 4MiB"
+
+  "/api/orders/*":
+    warmup: 0
+    min_samples: 1
+    p95_duration: 200ms
+    max_error_rate: 0%
+)";
+        BudgetConfig cfg;
+        std::string err;
+        CHECK(parse_budget_yaml(yaml, cfg, err));
+        CHECK(cfg.version == 1);
+        CHECK(cfg.default_warmup == 1);
+        CHECK(cfg.default_min_samples == 2);
+        CHECK(!cfg.allow_inconclusive);
+        CHECK(cfg.default_assertions.size() == 2);
+        CHECK(cfg.default_compare_assertions.size() == 1);
+        CHECK(cfg.routes.size() == 2);
+        CHECK(cfg.routes[0].method_filter == "GET");
+        CHECK(cfg.routes[0].uri_pattern == "/api/posts");
+        CHECK(cfg.routes[0].assertions.size() == 5);
+        CHECK(cfg.routes[0].compare_assertions.size() == 2);
+        CHECK(cfg.routes[1].method_filter.empty());
+        CHECK(cfg.routes[1].uri_pattern == "/api/orders/*");
+        CHECK(cfg.routes[1].has_warmup && cfg.routes[1].warmup == 0);
+
+        // Route matching (case-insensitive method, query string stripped, glob)
+        CHECK(route_matches_trace("GET", "/api/posts", "get", "/api/posts?page=2"));
+        CHECK(!route_matches_trace("GET", "/api/posts", "POST", "/api/posts"));
+        CHECK(route_matches_trace("", "/api/orders/*", "POST", "/api/orders/123?foo=1"));
+
+        // Invalid YAML configs rejected with line numbers
+        BudgetConfig bad;
+        CHECK(!parse_budget_yaml("version: 2\n", bad, err) && err.find("line 1") != std::string::npos);
+        CHECK(!parse_budget_yaml("defaults:\n\twarmup: 1\n", bad, err));  // tab indent
+        CHECK(!parse_budget_yaml("defaults:\n  bogus_key: 1\n", bad, err));
+        CHECK(!parse_budget_yaml("defaults:\n  min_samples: 0\n", bad, err));
+        CHECK(!parse_budget_yaml("defaults:\n  assertions:\n    - \"new_n_plus_one == 0\"\n", bad, err));
+        CHECK(!parse_budget_yaml("routes:\n  \"GET /a\":\n    max_queries: 5\n  \"get /a\":\n    max_queries: 6\n", bad, err));
+    }
+
+    auto make_loaded = [](std::string method, std::string uri, uint64_t wall_start,
+                          uint64_t dur_ns, uint64_t peak_mem, int n_queries,
+                          bool with_n1 = false, bool sql_err = false,
+                          bool q_trunc = false, bool obs_only = false) {
+        LoadedTrace lt;
+        lt.path = uri;
+        lt.trace.header.version = kTraceFormatVersion;
+        lt.trace.header.mode = obs_only ? static_cast<uint8_t>(Mode::ObserverOnly) : 0;
+        lt.trace.header.wall_start_ns = wall_start;
+        lt.trace.header.duration_ns = dur_ns;
+        lt.trace.header.peak_memory_bytes = peak_mem;
+        if (q_trunc) {
+            lt.trace.header.flags |= static_cast<uint8_t>(TraceFlags::QueriesTruncated);
+        }
+        lt.trace.method = std::move(method);
+        lt.trace.uri = std::move(uri);
+        lt.trace.symbols.push_back(Symbol{1, 10, 0, "handle", "/app/Ctrl.php"});
+        Event e0{0, 0, 0, EventType::RequestBegin, 0};
+        Event e1{1000, 1, 0, EventType::FuncBegin, 0};
+        Event e2{dur_ns - 1000, 1, 0, EventType::FuncEnd, 0};
+        Event e3{dur_ns, 0, 0, EventType::RequestEnd, 0};
+        lt.trace.events = {e0, e1, e2, e3};
+        lt.trace.header.event_count = 4;
+
+        for (int i = 0; i < n_queries; ++i) {
+            QueryRecord q{};
+            q.start_ns = static_cast<uint64_t>(2000 + i * 1000);
+            q.duration_ns = 500'000;
+            q.sql = with_n1 ? ("SELECT * FROM items WHERE id = " + std::to_string(i))
+                            : ("SELECT " + std::to_string(i) + " FROM t" + std::to_string(i));
+            q.origin_file = "/app/Ctrl.php";
+            q.origin_line = with_n1 ? 30 : static_cast<uint32_t>(40 + i);
+            q.origin_func = "handle";
+            if (sql_err && i == 0) {
+                q.flags = static_cast<uint8_t>(QueryFlags::Error);
+            }
+            lt.trace.queries.push_back(std::move(q));
+        }
+
+        lt.analysis = analyze_trace(lt.trace);
+        lt.diagnosis = diagnose_trace(lt.trace, lt.analysis);
+        return lt;
+    };
+
+    auto rule = [](std::string_view expr) {
+        AssertionRule r;
+        std::string err;
+        CHECK(parse_assertion_rule(expr, r, err));
+        return r;
+    };
+
+    // 2. Multi-trace batch evaluation: warm-up trim, exact rational percentiles, noise guard
+    {
+        std::vector<LoadedTrace> base_batch;
+        // Warm-up spike (500ms) followed by 5 stable 10ms..14ms samples
+        base_batch.push_back(make_loaded("GET", "/api/posts", 1, 500'000'000, 8 * 1024 * 1024, 2));
+        base_batch.push_back(make_loaded("GET", "/api/posts", 2, 10'000'000, 8 * 1024 * 1024, 2));
+        base_batch.push_back(make_loaded("GET", "/api/posts", 3, 11'000'000, 8 * 1024 * 1024, 2));
+        base_batch.push_back(make_loaded("GET", "/api/posts", 4, 12'000'000, 8 * 1024 * 1024, 2));
+        base_batch.push_back(make_loaded("GET", "/api/posts", 5, 13'000'000, 8 * 1024 * 1024, 2));
+        base_batch.push_back(make_loaded("GET", "/api/posts", 6, 14'000'000, 8 * 1024 * 1024, 2));
+
+        BatchEvalOptions opts;
+        opts.warmup = 1;  // Drops the 500ms cold start!
+        opts.min_samples = 3;
+
+        // Remaining sorted durations: [10, 11, 12, 13, 14] ms -> p50=12ms, p95=13.8ms, max=14ms
+        const AssertionReport rep = evaluate_batch_single(
+            base_batch,
+            {rule("duration.p50 == 12ms"),
+             rule("duration.p95 == 13.8ms"),
+             rule("duration.max == 14ms"),
+             rule("queries.max == 2"),
+             rule("error_rate == 0%")},
+            opts, "base_dir");
+        CHECK(rep.passed == 5 && rep.failed == 0 && rep.inconclusive == 0);
+        CHECK(rep.target_samples == 5 && rep.warmup_trimmed == 1);
+
+        // Compare against regressed target batch: 1 trace introduces N+1 + 20ms p95 (+44.9%)
+        std::vector<LoadedTrace> target_batch;
+        target_batch.push_back(make_loaded("GET", "/api/posts", 1, 600'000'000, 12 * 1024 * 1024, 2));
+        target_batch.push_back(make_loaded("GET", "/api/posts", 2, 15'000'000, 12 * 1024 * 1024, 2));
+        target_batch.push_back(make_loaded("GET", "/api/posts", 3, 16'000'000, 12 * 1024 * 1024, 2));
+        target_batch.push_back(make_loaded("GET", "/api/posts", 4, 17'000'000, 12 * 1024 * 1024, 2));
+        target_batch.push_back(make_loaded("GET", "/api/posts", 5, 18'000'000, 12 * 1024 * 1024, 2));
+        target_batch.push_back(make_loaded("GET", "/api/posts", 6, 20'000'000, 12 * 1024 * 1024, 5, true, true));
+
+        const AssertionReport cmp_rep = evaluate_batch_compare(
+            base_batch, target_batch,
+            {rule("duration.p50.regression_pct <= 10%"),                 // FAIL (12 -> 17 = +41.7%)
+             rule("duration.p50.regression_pct <= 10%, min_delta=6ms"),  // PASS (delta=5ms < 6ms)
+             rule("duration.p95.regression_pct <= 10%, min_delta=5ms"),  // FAIL (13.8 -> 19.6 = +5.8ms)
+             rule("new_n_plus_one == 0"),                                // FAIL (1)
+             rule("new_sql_errors == 0"),                                // FAIL (1)
+             rule("error_rate == 20%"),                                  // PASS (1/5 = 20%)
+             rule("peak_memory.p95.delta == 4MiB")},                     // PASS (+4MiB)
+            opts, "base_dir", "target_dir");
+        CHECK(cmp_rep.passed == 3 && cmp_rep.failed == 4 && cmp_rep.inconclusive == 0);
+
+        // Truncated target batch with confirmed violation vs base-truncated INCONCLUSIVE
+        std::vector<LoadedTrace> trunc_target = base_batch;
+        trunc_target.back() = make_loaded("GET", "/api/posts", 6, 14'000'000, 8 * 1024 * 1024, 10, true, false, true);
+        const AssertionReport trunc_rep = evaluate_batch_compare(
+            base_batch, trunc_target,
+            {rule("new_n_plus_one == 0"), rule("queries.max <= 5")},
+            opts, "base", "trunc_target");
+        CHECK(trunc_rep.failed == 2 && trunc_rep.inconclusive == 0);
+
+        const AssertionReport base_trunc_rep = evaluate_batch_compare(
+            trunc_target, target_batch,
+            {rule("new_n_plus_one == 0"), rule("queries.max.delta <= 5")},
+            opts, "trunc_base", "target");
+        CHECK(base_trunc_rep.inconclusive == 2 && base_trunc_rep.failed == 0);
+
+        // observer_only trace in batch -> INCONCLUSIVE on hook metrics, PASS on duration
+        std::vector<LoadedTrace> obs_batch = base_batch;
+        obs_batch.back() = make_loaded("GET", "/api/posts", 6, 14'000'000, 8 * 1024 * 1024, 0, false, false, false, true);
+        const AssertionReport obs_rep = evaluate_batch_single(
+            obs_batch, {rule("duration.max == 14ms"), rule("queries.max == 2")}, opts, "obs_batch");
+        CHECK(obs_rep.passed == 1 && obs_rep.inconclusive == 1 && obs_rep.failed == 0);
+
+        // Route budgets evaluation + text/markdown/json rendering
+        BudgetConfig cfg;
+        std::string cerr;
+        CHECK(parse_budget_yaml(R"(
+version: 1
+defaults:
+  warmup: 1
+  min_samples: 2
+routes:
+  "GET /api/posts":
+    p95_duration: 15ms
+    max_n_plus_one: 0
+    compare:
+      - "new_n_plus_one == 0"
+  "POST /api/missing":
+    p95_duration: 100ms
+)", cfg, cerr));
+
+        const BudgetReport brep = evaluate_budget_compare(
+            cfg, base_batch, target_batch, {}, false, 0, "", ".inspector.yml", "base_dir", "target_dir");
+        CHECK(brep.routes.size() == 2);
+        CHECK(brep.routes[0].report.failed == 3);       // p95=19.6ms>15ms, max_n_plus_one=1, new_n_plus_one=1
+        CHECK(brep.routes[1].report.inconclusive == 1); // missing route -> INCONCLUSIVE
+        CHECK(brep.exit_code(false) == 1);              // FAIL dominates INCONCLUSIVE
+
+        const std::string btxt = format_budget_report_text(brep);
+        const std::string bmd = format_budget_report_markdown(brep);
+        const std::string bjs = budget_report_to_json(brep, true);
+        CHECK(btxt.find("Route: GET /api/posts") != std::string::npos);
+        CHECK(bmd.find("### `GET /api/posts`") != std::string::npos);
+        CHECK(bmd.find("Base endpoint: `GET /api/posts`") != std::string::npos);
+        CHECK(bjs.find("\"mode\": \"budget_compare\"") != std::string::npos);
+        CHECK(bjs.find("\"base_endpoint\": \"GET /api/posts\"") != std::string::npos);
+
+        // 3. Endpoint/method mismatch guard in single-trace & batch compare
+        auto g_tr = make_loaded("CLI", "/tmp/g.php", 1, 50'000'000, 8 * 1024 * 1024, 21);
+        auto empty_tr = make_loaded("CLI", "/tmp/empty.php", 2, 1'000'000, 4 * 1024 * 1024, 0);
+        const CompareResult cmp_mis = compare_traces(
+            g_tr.trace, g_tr.analysis, empty_tr.trace, empty_tr.analysis);
+        const AssertionReport mis_rep = evaluate_assertions_compare(
+            g_tr.trace, g_tr.analysis, empty_tr.trace, empty_tr.analysis,
+            empty_tr.diagnosis, cmp_mis, {rule("queries.delta <= 0")},
+            "g.itrace", "empty.itrace", false);
+        CHECK(mis_rep.inconclusive == 1 && mis_rep.passed == 0 && mis_rep.failed == 0);
+        CHECK(mis_rep.exit_code(false) == 2);
+        CHECK(mis_rep.base_endpoint == "CLI /tmp/g.php");
+        CHECK(mis_rep.target_endpoint == "CLI /tmp/empty.php");
+        const std::string mis_md = format_assertion_report_markdown(mis_rep);
+        CHECK(mis_md.find("`CLI /tmp/g.php`") != std::string::npos);
+        CHECK(mis_md.find("`CLI /tmp/empty.php`") != std::string::npos);
+
+        // --allow-endpoint-mismatch overrides to allow comparison
+        const AssertionReport ov_rep = evaluate_assertions_compare(
+            g_tr.trace, g_tr.analysis, empty_tr.trace, empty_tr.analysis,
+            empty_tr.diagnosis, cmp_mis, {rule("queries.delta <= 0")},
+            "g.itrace", "empty.itrace", true);
+        CHECK(ov_rep.passed == 1 && ov_rep.inconclusive == 0 && ov_rep.results[0].actual == -21.0);
+
+        // Same endpoint with different query strings matches cleanly
+        auto q1_tr = make_loaded("GET", "/api/posts?page=1", 1, 10'000'000, 8 * 1024 * 1024, 2);
+        auto q2_tr = make_loaded("get", "/api/posts?page=2", 2, 10'000'000, 8 * 1024 * 1024, 2);
+        const CompareResult cmp_q = compare_traces(q1_tr.trace, q1_tr.analysis, q2_tr.trace, q2_tr.analysis);
+        const AssertionReport q_rep = evaluate_assertions_compare(
+            q1_tr.trace, q1_tr.analysis, q2_tr.trace, q2_tr.analysis,
+            q2_tr.diagnosis, cmp_q, {rule("queries.delta == 0")}, "q1", "q2", false);
+        CHECK(q_rep.passed == 1 && q_rep.inconclusive == 0);
+
+        // Method mismatch (GET vs POST on same path) -> INCONCLUSIVE
+        auto post_tr = make_loaded("POST", "/api/posts", 2, 10'000'000, 8 * 1024 * 1024, 2);
+        const CompareResult cmp_meth = compare_traces(q1_tr.trace, q1_tr.analysis, post_tr.trace, post_tr.analysis);
+        const AssertionReport meth_rep = evaluate_assertions_compare(
+            q1_tr.trace, q1_tr.analysis, post_tr.trace, post_tr.analysis,
+            post_tr.diagnosis, cmp_meth, {rule("queries.delta == 0")}, "get", "post", false);
+        CHECK(meth_rep.inconclusive == 1 && meth_rep.exit_code(false) == 2);
+
+        // Batch compare endpoint mismatch -> INCONCLUSIVE unless overridden
+        std::vector<LoadedTrace> b_posts = {
+            make_loaded("GET", "/api/posts", 1, 10'000'000, 8 * 1024 * 1024, 5),
+            make_loaded("GET", "/api/posts", 2, 12'000'000, 8 * 1024 * 1024, 5),
+        };
+        std::vector<LoadedTrace> t_login = {
+            make_loaded("GET", "/login", 1, 2'000'000, 4 * 1024 * 1024, 0),
+            make_loaded("GET", "/login", 2, 2'000'000, 4 * 1024 * 1024, 0),
+        };
+        BatchEvalOptions bopts;
+        const AssertionReport bmis = evaluate_batch_compare(
+            b_posts, t_login, {rule("queries.p50.delta <= 0")}, bopts, "base_dir", "target_dir");
+        CHECK(bmis.inconclusive == 1 && bmis.exit_code(false) == 2);
+        bopts.allow_endpoint_mismatch = true;
+        const AssertionReport bmis_ok = evaluate_batch_compare(
+            b_posts, t_login, {rule("queries.p50.delta <= 0")}, bopts, "base_dir", "target_dir");
+        CHECK(bmis_ok.passed == 1 && bmis_ok.exit_code(false) == 0);
+
+        // 4. CK26.2 review regressions:
+        //    - Wildcard URI allows different IDs with same method, rejects GET vs POST
+        //    - Duplicate YAML keys rejected
+        //    - Pre-v6 error_rate == 0% is INCONCLUSIVE
+        //    - Batch regressed_insights / new_critical_insights catch Warning -> Critical
+        //    - YAML route intersected with CLI --route narrows method cleanly
+        {
+            std::vector<LoadedTrace> get_ord = {
+                make_loaded("GET", "/api/orders/1", 1, 10'000'000, 8 * 1024 * 1024, 3),
+                make_loaded("GET", "/api/orders/2", 2, 10'000'000, 8 * 1024 * 1024, 3),
+            };
+            std::vector<LoadedTrace> get_ord2 = {
+                make_loaded("GET", "/api/orders/3", 1, 10'000'000, 8 * 1024 * 1024, 3),
+                make_loaded("GET", "/api/orders/4", 2, 10'000'000, 8 * 1024 * 1024, 3),
+            };
+            std::vector<LoadedTrace> post_ord = {
+                make_loaded("POST", "/api/orders/1", 1, 10'000'000, 8 * 1024 * 1024, 0),
+                make_loaded("POST", "/api/orders/2", 2, 10'000'000, 8 * 1024 * 1024, 0),
+            };
+            BatchEvalOptions wopts;
+            wopts.route_filter = "/api/orders/*";
+            const AssertionReport w_same = evaluate_batch_compare(
+                get_ord, get_ord2, {rule("queries.p50.delta == 0")}, wopts, "b", "t");
+            CHECK(w_same.passed == 1 && w_same.inconclusive == 0);
+            const AssertionReport w_diff_m = evaluate_batch_compare(
+                get_ord, post_ord, {rule("queries.p50.delta <= 0")}, wopts, "b", "t");
+            CHECK(w_diff_m.inconclusive == 1 && w_diff_m.exit_code(false) == 2);
+
+            // Duplicate YAML keys rejected
+            BudgetConfig dup_cfg;
+            std::string dup_err;
+            CHECK(!parse_budget_yaml(
+                "version: 1\ndefaults:\n  allow_endpoint_mismatch: false\n  allow_endpoint_mismatch: true\n",
+                dup_cfg, dup_err));
+            CHECK(!parse_budget_yaml(
+                "version: 1\nroutes:\n  \"GET /a\":\n    max_queries: 5\n    max_queries: 10\n",
+                dup_cfg, dup_err));
+
+            // Pre-v6 trace with 0 errors -> error_rate == 0% is INCONCLUSIVE
+            LoadedTrace v5_clean = make_loaded("GET", "/v5", 1, 10'000'000, 8 * 1024 * 1024, 1);
+            v5_clean.trace.header.version = kTraceFormatVersionV5;
+            const AssertionReport v5_rep = evaluate_assertions_single(
+                v5_clean.trace, v5_clean.analysis, v5_clean.diagnosis,
+                {rule("error_rate == 0%")}, "v5.itrace");
+            CHECK(v5_rep.inconclusive == 1 && v5_rep.exit_code(false) == 2);
+
+            // Batch insight severity regression (Warning -> Critical)
+            auto make_ins_trace = [&](DiagnosticSeverity sev, uint32_t impact) {
+                LoadedTrace lt = make_loaded("GET", "/profile", 1, 50'000'000, 8 * 1024 * 1024, 0);
+                Diagnostic d;
+                d.rule_id = "mem.excessive_growth";
+                d.severity = sev;
+                d.impact_score = impact;
+                d.group_key = "req\x1f/profile";
+                d.origin_file = "/app/P.php";
+                d.origin_func = "run";
+                lt.diagnosis.diagnostics.push_back(std::move(d));
+                return lt;
+            };
+            std::vector<LoadedTrace> b_warn = {
+                make_ins_trace(DiagnosticSeverity::Warning, 55),
+                make_ins_trace(DiagnosticSeverity::Warning, 55),
+            };
+            std::vector<LoadedTrace> t_crit = {
+                make_ins_trace(DiagnosticSeverity::Critical, 85),
+                make_ins_trace(DiagnosticSeverity::Critical, 85),
+            };
+            const AssertionReport ins_rep = evaluate_batch_compare(
+                b_warn, t_crit,
+                {rule("new_insights == 0"), rule("regressed_insights == 0"), rule("new_critical_insights == 0")},
+                BatchEvalOptions{}, "bw", "tc");
+            CHECK(ins_rep.results[0].status == AssertionStatus::Pass && ins_rep.results[0].actual == 0.0);
+            CHECK(ins_rep.results[1].status == AssertionStatus::Fail && ins_rep.results[1].actual == 1.0);
+            CHECK(ins_rep.results[2].status == AssertionStatus::Fail && ins_rep.results[2].actual == 1.0);
+
+            // A cross-origin duplicate uses a fingerprint without a unit separator.
+            auto duplicate = [&](const char* fp) {
+                auto lt = make_ins_trace(DiagnosticSeverity::Warning, 55);
+                auto& d = lt.diagnosis.diagnostics.front();
+                d.category = DiagnosticCategory::Database;
+                d.rule_id = "db.duplicate_queries";
+                d.group_key = "db.duplicate_queries:cross:" + std::string(fp);
+                return lt;
+            };
+            const auto x = duplicate("SELECT sqlite_version()");
+            const auto y = duplicate("SELECT sqlite_source_id()");
+            const auto cross = evaluate_batch_compare({x, x}, {y, y},
+                {rule("new_insights == 0")}, BatchEvalOptions{}, "x", "y");
+            CHECK(cross.failed == 1 && cross.results[0].actual == 1.0);
+
+            // Only the target has memory instrumentation, so a hotspot is not proven new.
+            auto off = x;
+            off.diagnosis.diagnostics.clear();
+            off.analysis.has_memory = false;
+            auto on = x;
+            on.analysis.has_memory = true;
+            auto& hotspot = on.diagnosis.diagnostics.front();
+            hotspot.category = DiagnosticCategory::Memory;
+            hotspot.rule_id = "mem.hotspot";
+            hotspot.group_key = "mem.hotspot:run@/app/P.php:5";
+            const auto mixed = evaluate_batch_compare({off, off}, {on, on},
+                {rule("new_insights == 0")}, BatchEvalOptions{}, "off", "on");
+            CHECK(mixed.inconclusive == 1 && mixed.exit_code(false) == 2);
+
+            // YAML wildcard route intersected with CLI --route GET /api/orders/1 excludes POST traces
+            BudgetConfig post_cfg;
+            std::string pc_err;
+            CHECK(parse_budget_yaml("version: 1\nroutes:\n  \"/api/orders/*\":\n    max_queries: 5\n", post_cfg, pc_err));
+            const BudgetReport inter_rep = evaluate_budget_single(
+                post_cfg, post_ord, {}, false, 0, "GET /api/orders/1", "post.yml", "justpost");
+            CHECK(inter_rep.routes.size() == 1);
+            CHECK(inter_rep.routes[0].target_total == 0 && inter_rep.inconclusive == 1);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -5437,6 +5838,7 @@ int main() {
     test_trigger_policy_and_v7_codec();
     test_distributed_tracing_w3c_and_v8_codec();
     test_ck26_assertion_engine();
+    test_ck26_2_batch_and_budgets();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }

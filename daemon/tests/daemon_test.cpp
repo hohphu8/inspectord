@@ -3165,6 +3165,185 @@ void test_distributed_tracing_v10_and_api() {
     remove_db_files(db_path);
 }
 
+void test_daemon_route_budgets_ck26_3() {
+    const std::string db_path =
+        "/tmp/inspectord_ck263_budgets_" + std::to_string(::getpid()) + ".db";
+    remove_db_files(db_path);
+
+    inspectord::Storage storage;
+    CHECK(storage.open(db_path));
+
+    auto insert_req = [&](std::string method, std::string uri, uint64_t dur_ns,
+                          uint64_t peak_mem, int n_queries, bool with_n1,
+                          bool with_suppressed_warn, bool with_fatal,
+                          uint64_t wall_start_ns = 0) {
+        inspector::Runtime rt;
+        CHECK(rt.init(64));
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+        const uint32_t s_main = rt.intern_symbol(0x101, "App", "handle", "/app/Ctrl.php", 10, 0);
+        rt.on_func_begin(0xA1, s_main, 0);
+        rt.on_func_end(0xA1, 0);
+        rt.on_request_end();
+
+        inspector::TraceHeader hdr{};
+        hdr.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+        hdr.pid = 777;
+        hdr.wall_start_ns = wall_start_ns;
+        hdr.duration_ns = dur_ns;
+        hdr.peak_memory_bytes = peak_mem;
+
+        std::vector<inspector::QueryRecord> qs;
+        for (int i = 0; i < n_queries; ++i) {
+            inspector::QueryRecord q{};
+            q.start_ns = static_cast<uint64_t>(1000 + i * 500);
+            q.duration_ns = 100'000;
+            q.sql = with_n1 ? ("SELECT * FROM items WHERE id = " + std::to_string(i))
+                            : ("SELECT " + std::to_string(i) + " FROM t" + std::to_string(i));
+            q.origin_file = "/app/Ctrl.php";
+            q.origin_line = with_n1 ? 25 : static_cast<uint32_t>(30 + i);
+            qs.push_back(std::move(q));
+        }
+
+        std::vector<inspector::ErrorRecord> errs;
+        if (with_suppressed_warn) {
+            inspector::ErrorRecord e{};
+            e.timestamp_ns = 5000;
+            e.kind = inspector::ErrorKind::PhpError;
+            e.severity = inspector::ErrorSeverity::Warning;
+            e.flags = static_cast<uint8_t>(inspector::ErrorFlags::Suppressed);
+            e.type_name = "E_USER_WARNING";
+            e.message = "muted";
+            e.file = "/app/Ctrl.php";
+            e.line = 12;
+            errs.push_back(std::move(e));
+        }
+        if (with_fatal) {
+            inspector::ErrorRecord e{};
+            e.timestamp_ns = 6000;
+            e.kind = inspector::ErrorKind::PhpError;
+            e.severity = inspector::ErrorSeverity::Fatal;
+            e.type_name = "E_USER_ERROR";
+            e.message = "fatal boom";
+            e.file = "/app/Ctrl.php";
+            e.line = 18;
+            errs.push_back(std::move(e));
+        }
+
+        std::vector<uint8_t> raw;
+        CHECK(inspector::serialize_trace(hdr, method, uri, rt.symbols(), rt.buffer().view(),
+                                         raw, qs, {}, {}, errs));
+        rt.shutdown();
+        inspector::TraceData tr;
+        CHECK(inspector::deserialize_trace(raw, tr));
+        const int64_t id = storage.insert_trace(tr, inspector::analyze_trace(tr), raw);
+        CHECK(id > 0);
+    };
+
+    // GET /api/fast: 1 cold warm-up (500ms) + 2 fast (10ms) with @-suppressed warning only -> PASS
+    insert_req("GET", "/api/fast", 500'000'000ULL, 8 * 1024 * 1024, 1, false, true, false, 1000);
+    insert_req("GET", "/api/fast", 10'000'000ULL, 8 * 1024 * 1024, 1, false, true, false, 2000);
+    insert_req("GET", "/api/fast", 12'000'000ULL, 8 * 1024 * 1024, 1, false, true, false, 3000);
+
+    // GET /api/slow: violates p95_duration, max_n_plus_one, and max_uncaught_errors (PHP fatal) -> FAIL
+    insert_req("GET", "/api/slow", 180'000'000ULL, 16 * 1024 * 1024, 5, true, false, true, 4000);
+
+    // GET /api/order: worker B started later (wall_start=200) with 3 queries finished/ingested FIRST;
+    // worker A started earlier (wall_start=100) with 1 query finished SECOND.
+    // Warmup=1 must drop A (earlier wall_start) and keep B (3 queries > max_queries 2) => FAIL.
+    insert_req("GET", "/api/order", 1'000'000ULL, 8 * 1024 * 1024, 3, false, false, false, 200);
+    insert_req("GET", "/api/order", 300'000'000ULL, 8 * 1024 * 1024, 1, false, false, false, 100);
+
+    inspector::BudgetConfig cfg;
+    std::string berr;
+    CHECK(inspector::parse_budget_yaml(R"(
+version: 1
+defaults:
+  warmup: 0
+  min_samples: 1
+  max_uncaught_errors: 0
+routes:
+  "GET /api/fast":
+    warmup: 1
+    p95_duration: 50ms
+    max_errors: 0
+  "GET /api/slow":
+    p95_duration: 50ms
+    max_n_plus_one: 0
+  "GET /api/order":
+    warmup: 1
+    max_queries: 2
+  "GET /api/missing":
+    p95_duration: 100ms
+  "GET /api/compare_only":
+    compare:
+      - "new_n_plus_one == 0"
+)", cfg, berr));
+
+    inspectord::HttpServer http;
+    CHECK(http.start("127.0.0.1", 0, db_path, ""));
+    const uint16_t port = http.bound_port();
+    std::atomic<bool> stop_flag{false};
+    std::thread http_thread([&]() { http.run(stop_flag); });
+
+    // Before configuring budgets: /api/health has budgets_configured=false, /api/budgets returns configured=false.
+    const std::string h0 = http_request_local(
+        port, "GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(h0.find("\"budgets_configured\":false") != std::string::npos);
+    const std::string b0 = http_request_local(
+        port, "GET /api/budgets?window=all HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(b0.find("200 OK") != std::string::npos);
+    CHECK(b0.find("{\"configured\":false}") != std::string::npos);
+
+    // Configure budgets live and verify /api/health, /api/budgets, and /api/trends.
+    http.set_budget_config(".inspector.yml", cfg);
+
+    const std::string h1 = http_request_local(
+        port, "GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(h1.find("\"budgets_configured\":true") != std::string::npos);
+
+    const std::string b1 = http_request_local(
+        port, "GET /api/budgets?window=all HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(b1.find("200 OK") != std::string::npos);
+    CHECK(b1.find("\"configured\":true") != std::string::npos);
+    CHECK(b1.find("\"status\":\"fail\"") != std::string::npos);
+    // GET /api/fast passes (warmup trimmed 500ms spike, @-suppressed warning ignored via live BLOB decode!)
+    CHECK(b1.find("\"route\":\"GET /api/fast\",\"status\":\"pass\"") != std::string::npos);
+    // GET /api/slow fails (duration, N+1, and PHP fatal via live BLOB decode!)
+    CHECK(b1.find("\"route\":\"GET /api/slow\",\"status\":\"fail\"") != std::string::npos);
+    // GET /api/order fails because warmup follows wall_start_ns (drops A, keeps B with 3 queries)
+    CHECK(b1.find("\"route\":\"GET /api/order\",\"status\":\"fail\"") != std::string::npos);
+    // GET /api/missing and GET /api/compare_only are inconclusive
+    CHECK(b1.find("\"route\":\"GET /api/missing\",\"status\":\"inconclusive\"") != std::string::npos);
+    CHECK(b1.find("\"route\":\"GET /api/compare_only\",\"status\":\"inconclusive\"") != std::string::npos);
+
+    // Filter matching no configured route returns status=inconclusive (not pass)
+    const std::string unm = http_request_local(
+        port, "GET /api/budgets?window=all&endpoint=GET%20%2Flogin HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(unm.find("200 OK") != std::string::npos);
+    CHECK(unm.find("\"status\":\"inconclusive\"") != std::string::npos);
+    CHECK(unm.find("\"total\":0") != std::string::npos);
+
+    // /api/trends embeds both top-level budgets and per-endpoint budget badges
+    const std::string t1 = http_request_local(
+        port, "GET /api/trends?window=all HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(t1.find("200 OK") != std::string::npos);
+    CHECK(t1.find("\"budgets\":{\"configured\":true") != std::string::npos);
+    CHECK(t1.find("\"budget\":{\"route\":\"GET /api/fast\",\"status\":\"pass\"") != std::string::npos);
+    CHECK(t1.find("\"budget\":{\"route\":\"GET /api/slow\",\"status\":\"fail\"") != std::string::npos);
+
+    // Invalid window on /api/budgets returns 400
+    const std::string bad_w = http_request_local(
+        port, "GET /api/budgets?window=bogus HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(bad_w.find("400 Bad Request") != std::string::npos);
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    http.wakeup();
+    http_thread.join();
+    http.stop();
+    storage.close();
+    remove_db_files(db_path);
+}
+
 }  // namespace
 
 int main() {
@@ -3188,6 +3367,7 @@ int main() {
     test_redis_v6_api_chrome_trace_and_compare();
     test_trends_v8_migration_percentiles_and_api();
     test_distributed_tracing_v10_and_api();
+    test_daemon_route_budgets_ck26_3();
     std::puts("inspectord_test: all tests passed");
     return 0;
 }

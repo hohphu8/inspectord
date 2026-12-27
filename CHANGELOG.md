@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
+### Added
+
+- **CK27 (Allocator-Level Memory Tracking and Allocation Flame Graph)**:
+  - **Opt-in ZendMM allocator hook (`ext/inspector.c`, `core/include/inspector/event_buffer.hpp`, `core/src/runtime.cpp`)**: added `inspector.alloc_tracking=0` (`PHP_INI_SYSTEM`), keeping the 16-byte `Event` struct and 64-byte `TraceHeader` unchanged via an optional 16-byte `AllocSample { alloc_bytes, alloc_count }` side buffer, with PHP 8.4+ `zend_mm_set_custom_handlers_ex()` forwarding, PHP 8.2/8.3 `gc_mem_caches()` native-heap GC safety, `USE_ZEND_ALLOC=0` and existing custom-heap non-interference, `inspector_alloc_stats()` / `inspector_alloc_samples()` / `inspector_status()` fields, and overhead benchmarks (`+21.74 ns/pair` vs vanilla on 1M alloc+free pairs on PHP 8.4).
+  - **`.itrace` v9 binary format & Fiber-aware allocation analyzer (`core/src/trace_codec.cpp`, `core/src/analyzer.cpp`)**: added `TraceFlags::HasAlloc = 1U << 7` with an optional `event_count * 16` byte `AllocSample` section (full v1-v9 backward-compatible decode ignoring stray bit 7 on v1-v8), per-node and per-symbol `alloc_bytes`, `self_alloc_bytes`, `alloc_count`, `self_alloc_count`, `freed_bytes`, `self_freed_bytes`, and `max_alloc_bytes` with Fiber active-segment isolation and recursion-safe inclusive sums.
+  - **26-rule Diagnosis Engine, Compare Engine, and CK26 Assertions (`core/src/diagnosis.cpp`, `core/src/compare.cpp`, `core/src/assert_engine.cpp`, `core/src/batch_engine.cpp`, `core/src/budget_config.cpp`)**: upgraded `mem.churn` to High confidence when allocator data is present, added `mem.excessive_allocations` and `mem.alloc_hotspot` (with line-shift normalization and `Incomplete` guards on mismatched allocator capture/modes), and added full single/compare/batch CK26 assertion metrics (`alloc_bytes`, `alloc_count`, `freed_bytes` across `.p50`/`.p95`/`.p99`/`.max`/`.delta`/`.regression_pct`) plus `.inspector.yml` shorthands (`p95_alloc_bytes`, `max_alloc_bytes`, `max_alloc_count`).
+  - **Daemon API, SSE, Chrome Trace, and CLI (`daemon/`, `cli/inspector_dump.cpp`)**: unified normalized `summary_flags()` across SQLite and SSE (`has_alloc`), exposed allocation totals/hotspots/nodes/compare deltas (JSON `null` when unavailable or truncated), added `alloc_b`/`self_alloc_b`/`alloc_cnt`/`self_alloc_cnt`/`freed_b` in Chrome Trace `args`, live daemon route budget BLOB decoding for allocation budgets, and `inspector-dump --sort-alloc`.
+  - **Web UI Allocation Flame Graph & Docs (`ui/`, `docs/ck27.md`)**: added `Alloc Bytes` and `Alloc Count` left-heavy bottom-up Flame Graphs (with `Shift+Drag` integer range selection, deep-leaf minimap highlight, and viewport-aware search/tooltip positioning), `Allocated` KPI card with baseline hydration, Hotspots `Alloc` / `Self Alloc` / `Allocs` / `Self Allocs` / `Freed` columns, Call Tree / Tooltip / Span Inspector allocator details, Compare `Allocated Delta` KPI & sticky-Symbol Function Diff (`Delta Self Alloc`, `Delta Allocs`, scroll-preserving sort), metric-aware Insights deep links, PHPT tests `036`-`037`, and full documentation in `docs/ck27.md`.
+
+### Fixed
+
+- **CK26 endpoint mismatch guard (`core/src/assert_engine.cpp`, `core/src/batch_engine.cpp`)**: kept `endpoint_mismatch` exiting `2` even when `--allow-inconclusive` or `defaults.allow_inconclusive: true` is enabled; only `--allow-endpoint-mismatch` or `defaults.allow_endpoint_mismatch: true` overrides endpoint/method mismatch protection.
+
 ## [0.4.0] - 2026-12-27
 
 ### Added
@@ -130,7 +145,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - PHP 8.4 NTS extension (`inspector.so`) with `always_on`, `deep`, and `observer_only` modes.
   - `.itrace` codec, atomic file sink, `TraceAnalyzer` (`wall`, `active`, `suspended`, `observed_self`, `unobserved`), `inspector-dump` CLI, and overhead benchmarks.
 
-[Unreleased]: https://github.com/hohphu8/inspectord/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/hohphu8/inspectord/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/hohphu8/inspectord/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/hohphu8/inspectord/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/hohphu8/inspectord/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/hohphu8/inspectord/compare/v0.2.0...v0.3.0

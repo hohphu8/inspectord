@@ -225,8 +225,8 @@ uint8_t inspector_php_error_type_severity(int php_errno) {
     return static_cast<uint8_t>(inspector::php_error_type_severity(php_errno));
 }
 
-bool inspector_bridge_init(uint32_t buffer_capacity, bool memory_enabled) {
-    return g_runtime.init(buffer_capacity, memory_enabled);
+bool inspector_bridge_init(uint32_t buffer_capacity, bool memory_enabled, bool alloc_enabled) {
+    return g_runtime.init(buffer_capacity, memory_enabled, alloc_enabled);
 }
 
 void inspector_bridge_shutdown(void) {
@@ -239,6 +239,20 @@ bool inspector_bridge_set_memory_enabled(bool memory_enabled) {
 
 bool inspector_bridge_is_memory_enabled(void) {
     return g_runtime.is_memory_enabled();
+}
+
+bool inspector_bridge_set_alloc_enabled(bool alloc_enabled) {
+    return g_runtime.set_alloc_enabled(alloc_enabled);
+}
+
+bool inspector_bridge_is_alloc_enabled(void) {
+    return g_runtime.is_alloc_enabled();
+}
+
+void inspector_bridge_sync_request_begin_memory(int64_t start_memory_bytes,
+                                                uint64_t start_alloc_bytes,
+                                                uint64_t start_alloc_count) {
+    g_runtime.sync_request_begin_memory(start_memory_bytes, start_alloc_bytes, start_alloc_count);
 }
 
 void inspector_bridge_request_begin(bool enabled, uint8_t mode, int64_t start_memory_bytes) {
@@ -433,6 +447,8 @@ void inspector_bridge_request_end(const inspector_request_meta_t *meta) {
         }
         cpp_meta.peak_memory_bytes = meta->peak_memory_bytes;
         cpp_meta.end_memory_bytes = meta->end_memory_bytes;
+        cpp_meta.end_alloc_bytes = meta->end_alloc_bytes;
+        cpp_meta.end_alloc_count = meta->end_alloc_count;
         cpp_meta.socket_timeout_ms = meta->socket_timeout_ms;
     }
     g_runtime.on_request_end(cpp_meta);
@@ -473,6 +489,23 @@ bool inspector_bridge_try_func_begin_mem(uintptr_t frame_ptr,
     return true;
 }
 
+bool inspector_bridge_try_func_begin_alloc(uintptr_t frame_ptr,
+                                           uintptr_t func_key,
+                                           uint8_t flags,
+                                           int64_t memory_bytes,
+                                           uint64_t alloc_bytes,
+                                           uint64_t alloc_count) {
+    if (!g_runtime.is_func_tracing_active()) {
+        return true;
+    }
+    const uint32_t symbol_id = g_runtime.lookup_symbol(func_key);
+    if (symbol_id == 0) {
+        return false;
+    }
+    g_runtime.on_func_begin(frame_ptr, symbol_id, flags, memory_bytes, alloc_bytes, alloc_count);
+    return true;
+}
+
 uint32_t inspector_bridge_lookup_symbol(uintptr_t func_key) {
     return g_runtime.lookup_symbol(func_key);
 }
@@ -505,6 +538,15 @@ void inspector_bridge_func_begin_mem(uintptr_t frame_ptr,
     g_runtime.on_func_begin(frame_ptr, symbol_id, flags, memory_bytes);
 }
 
+void inspector_bridge_func_begin_alloc(uintptr_t frame_ptr,
+                                       uint32_t symbol_id,
+                                       uint8_t flags,
+                                       int64_t memory_bytes,
+                                       uint64_t alloc_bytes,
+                                       uint64_t alloc_count) {
+    g_runtime.on_func_begin(frame_ptr, symbol_id, flags, memory_bytes, alloc_bytes, alloc_count);
+}
+
 void inspector_bridge_func_end(uintptr_t frame_ptr, uint8_t extra_flags) {
     g_runtime.on_func_end(frame_ptr, extra_flags);
 }
@@ -513,12 +555,28 @@ void inspector_bridge_func_end_mem(uintptr_t frame_ptr, uint8_t extra_flags, int
     g_runtime.on_func_end(frame_ptr, extra_flags, memory_bytes);
 }
 
+void inspector_bridge_func_end_alloc(uintptr_t frame_ptr,
+                                     uint8_t extra_flags,
+                                     int64_t memory_bytes,
+                                     uint64_t alloc_bytes,
+                                     uint64_t alloc_count) {
+    g_runtime.on_func_end(frame_ptr, extra_flags, memory_bytes, alloc_bytes, alloc_count);
+}
+
 void inspector_bridge_fiber_switch(uintptr_t from_ctx, uintptr_t to_ctx) {
     g_runtime.on_fiber_switch(from_ctx, to_ctx);
 }
 
 void inspector_bridge_fiber_switch_mem(uintptr_t from_ctx, uintptr_t to_ctx, int64_t memory_bytes) {
     g_runtime.on_fiber_switch(from_ctx, to_ctx, memory_bytes);
+}
+
+void inspector_bridge_fiber_switch_alloc(uintptr_t from_ctx,
+                                         uintptr_t to_ctx,
+                                         int64_t memory_bytes,
+                                         uint64_t alloc_bytes,
+                                         uint64_t alloc_count) {
+    g_runtime.on_fiber_switch(from_ctx, to_ctx, memory_bytes, alloc_bytes, alloc_count);
 }
 
 void inspector_bridge_fiber_destroy(uintptr_t ctx) {
@@ -686,6 +744,7 @@ void inspector_bridge_get_stats(inspector_stats_t *out) {
     out->redis_count = stats.redis_count;
     out->dropped_redis = stats.dropped_redis;
     out->memory_sample_count = stats.memory_sample_count;
+    out->alloc_sample_count = stats.alloc_sample_count;
     out->suppressed_count = stats.suppressed_count;
     out->buffer_capacity = stats.buffer_capacity;
     out->event_size = stats.event_size;
@@ -694,6 +753,7 @@ void inspector_bridge_get_stats(inspector_stats_t *out) {
     out->active = stats.active;
     out->incomplete = stats.incomplete;
     out->memory_enabled = stats.memory_enabled;
+    out->alloc_enabled = stats.alloc_enabled;
     out->head_triggered = stats.head_triggered;
     out->sampled = stats.sampled;
     out->excluded_by_uri = stats.excluded_by_uri;
@@ -709,6 +769,23 @@ void inspector_bridge_get_stats(inspector_stats_t *out) {
 
 size_t inspector_bridge_event_count(void) {
     return g_runtime.buffer().size();
+}
+
+size_t inspector_bridge_alloc_sample_count(void) {
+    return g_runtime.buffer().alloc_view().size();
+}
+
+bool inspector_bridge_get_alloc_sample(size_t index, inspector_alloc_sample_view_t *out) {
+    if (out == nullptr) {
+        return false;
+    }
+    const auto samples = g_runtime.buffer().alloc_view();
+    if (index >= samples.size()) {
+        return false;
+    }
+    out->alloc_bytes = samples[index].alloc_bytes;
+    out->alloc_count = samples[index].alloc_count;
+    return true;
 }
 
 bool inspector_bridge_get_event(size_t index, inspector_event_view_t *out) {

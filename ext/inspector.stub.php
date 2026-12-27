@@ -19,3 +19,7 @@ function inspector_trigger(): bool {}
 function inspector_traceparent(): string {}
 
 function inspector_trace_context(): array {}
+
+function inspector_alloc_stats(): array {}
+
+function inspector_alloc_samples(): array {}

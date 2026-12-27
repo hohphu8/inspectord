@@ -125,6 +125,7 @@ typedef struct inspector_stats_t {
     uint64_t redis_count;
     uint64_t dropped_redis;
     uint64_t memory_sample_count;
+    uint64_t alloc_sample_count;
     uint64_t suppressed_count;
     uint32_t buffer_capacity;
     uint32_t event_size;
@@ -133,6 +134,7 @@ typedef struct inspector_stats_t {
     bool active;
     bool incomplete;
     bool memory_enabled;
+    bool alloc_enabled;
     bool head_triggered;
     bool sampled;
     bool excluded_by_uri;
@@ -258,6 +260,11 @@ typedef struct inspector_event_view_t {
     uint32_t line;
 } inspector_event_view_t;
 
+typedef struct inspector_alloc_sample_view_t {
+    uint64_t alloc_bytes;
+    uint64_t alloc_count;
+} inspector_alloc_sample_view_t;
+
 typedef struct inspector_request_meta_t {
     const char *method;
     const char *uri;
@@ -265,6 +272,8 @@ typedef struct inspector_request_meta_t {
     const char *socket_path;
     uint64_t peak_memory_bytes;
     int64_t end_memory_bytes;
+    uint64_t end_alloc_bytes;
+    uint64_t end_alloc_count;
     int socket_timeout_ms;
 } inspector_request_meta_t;
 
@@ -295,10 +304,15 @@ const char *inspector_error_severity_to_str(uint8_t severity);
 const char *inspector_php_error_type_name(int php_errno);
 uint8_t inspector_php_error_type_severity(int php_errno);
 
-bool inspector_bridge_init(uint32_t buffer_capacity, bool memory_enabled);
+bool inspector_bridge_init(uint32_t buffer_capacity, bool memory_enabled, bool alloc_enabled);
 void inspector_bridge_shutdown(void);
 bool inspector_bridge_set_memory_enabled(bool memory_enabled);
 bool inspector_bridge_is_memory_enabled(void);
+bool inspector_bridge_set_alloc_enabled(bool alloc_enabled);
+bool inspector_bridge_is_alloc_enabled(void);
+void inspector_bridge_sync_request_begin_memory(int64_t start_memory_bytes,
+                                                uint64_t start_alloc_bytes,
+                                                uint64_t start_alloc_count);
 void inspector_bridge_request_begin(bool enabled, uint8_t mode, int64_t start_memory_bytes);
 bool inspector_bridge_request_begin_triggered(bool enabled,
                                               uint8_t mode,
@@ -347,6 +361,12 @@ bool inspector_bridge_try_func_begin_mem(uintptr_t frame_ptr,
                                          uintptr_t func_key,
                                          uint8_t flags,
                                          int64_t memory_bytes);
+bool inspector_bridge_try_func_begin_alloc(uintptr_t frame_ptr,
+                                           uintptr_t func_key,
+                                           uint8_t flags,
+                                           int64_t memory_bytes,
+                                           uint64_t alloc_bytes,
+                                           uint64_t alloc_count);
 uint32_t inspector_bridge_lookup_symbol(uintptr_t func_key);
 uint32_t inspector_bridge_intern_symbol(uintptr_t func_key,
                                         const char *class_name,
@@ -362,10 +382,26 @@ void inspector_bridge_func_begin_mem(uintptr_t frame_ptr,
                                      uint32_t symbol_id,
                                      uint8_t flags,
                                      int64_t memory_bytes);
+void inspector_bridge_func_begin_alloc(uintptr_t frame_ptr,
+                                       uint32_t symbol_id,
+                                       uint8_t flags,
+                                       int64_t memory_bytes,
+                                       uint64_t alloc_bytes,
+                                       uint64_t alloc_count);
 void inspector_bridge_func_end(uintptr_t frame_ptr, uint8_t extra_flags);
 void inspector_bridge_func_end_mem(uintptr_t frame_ptr, uint8_t extra_flags, int64_t memory_bytes);
+void inspector_bridge_func_end_alloc(uintptr_t frame_ptr,
+                                     uint8_t extra_flags,
+                                     int64_t memory_bytes,
+                                     uint64_t alloc_bytes,
+                                     uint64_t alloc_count);
 void inspector_bridge_fiber_switch(uintptr_t from_ctx, uintptr_t to_ctx);
 void inspector_bridge_fiber_switch_mem(uintptr_t from_ctx, uintptr_t to_ctx, int64_t memory_bytes);
+void inspector_bridge_fiber_switch_alloc(uintptr_t from_ctx,
+                                         uintptr_t to_ctx,
+                                         int64_t memory_bytes,
+                                         uint64_t alloc_bytes,
+                                         uint64_t alloc_count);
 void inspector_bridge_fiber_destroy(uintptr_t ctx);
 void inspector_bridge_mark_incomplete(void);
 
@@ -486,6 +522,8 @@ void inspector_bridge_record_dropped_redis(void);
 void inspector_bridge_get_stats(inspector_stats_t *out);
 size_t inspector_bridge_event_count(void);
 bool inspector_bridge_get_event(size_t index, inspector_event_view_t *out);
+size_t inspector_bridge_alloc_sample_count(void);
+bool inspector_bridge_get_alloc_sample(size_t index, inspector_alloc_sample_view_t *out);
 size_t inspector_bridge_query_count(void);
 bool inspector_bridge_get_query(size_t index, inspector_query_view_t *out);
 size_t inspector_bridge_http_count(void);

@@ -5831,6 +5831,126 @@ routes:
     }
 }
 
+void test_alloc_tracking_side_buffer_and_runtime() {
+    using namespace inspector;
+    // 1. Struct layout invariants: Event stays 16B, AllocSample is 16B.
+    CHECK(sizeof(Event) == 16);
+    CHECK(sizeof(AllocSample) == 16);
+
+    // 2. EventBuffer: alloc side buffer disabled by default, opt-in aligned 1:1 with truncation.
+    {
+        EventBuffer buf;
+        CHECK(buf.allocate(4, false, false));
+        CHECK(!buf.has_memory());
+        CHECK(!buf.has_alloc());
+        CHECK(buf.alloc_view().empty());
+
+        CHECK(buf.allocate(4, true, true));
+        CHECK(buf.has_memory());
+        CHECK(buf.has_alloc());
+
+        const Event e0{0, 0, 0, EventType::RequestBegin, 0};
+        const Event e1{10, 1, 0, EventType::FuncBegin, 0};
+        const Event e2{20, 1, 0, EventType::FuncEnd, 0};
+        const Event e3{30, 0, 0, EventType::RequestEnd, 0};
+        const Event e4{40, 2, 0, EventType::FuncBegin, 0};
+
+        CHECK(buf.push_with_memory_alloc(e0, 1000, 0, 0));
+        buf.update_first_memory_alloc(1200, 0, 0);
+        CHECK(buf.push_with_memory_alloc(e1, 1200, 64, 1));
+        CHECK(buf.push_with_memory_alloc(e2, 1200, 4'194'368, 42));
+        CHECK(buf.push_with_memory_alloc(e3, 1200, 4'194'368, 42));
+        CHECK(!buf.push_with_memory_alloc(e4, 2000, 5'000'000, 50));
+
+        CHECK(buf.size() == 4);
+        CHECK(buf.dropped() == 1);
+        CHECK(buf.truncated());
+        CHECK(buf.memory_view().size() == 4);
+        CHECK(buf.alloc_view().size() == 4);
+        CHECK(buf.memory_view()[0] == 1200);
+        CHECK(buf.alloc_view()[0].alloc_bytes == 0 && buf.alloc_view()[0].alloc_count == 0);
+        CHECK(buf.alloc_view()[1].alloc_bytes == 64 && buf.alloc_view()[1].alloc_count == 1);
+        CHECK(buf.alloc_view()[2].alloc_bytes == 4'194'368 && buf.alloc_view()[2].alloc_count == 42);
+        CHECK(buf.alloc_view()[3].alloc_bytes == 4'194'368 && buf.alloc_view()[3].alloc_count == 42);
+
+        // Large >8 GiB cumulative allocations fit cleanly in uint64_t.
+        buf.reset();
+        const uint64_t huge_bytes = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+        const uint64_t huge_count = 5'000'000'000ULL;
+        CHECK(buf.push_with_memory_alloc(e0, 4096, huge_bytes, huge_count));
+        CHECK(buf.alloc_view().size() == 1);
+        CHECK(buf.alloc_view()[0].alloc_bytes == huge_bytes);
+        CHECK(buf.alloc_view()[0].alloc_count == huge_count);
+
+        // Toggle alloc off frees only alloc side buffer.
+        CHECK(buf.set_alloc_enabled(false));
+        CHECK(!buf.has_alloc());
+        CHECK(buf.has_memory());
+        CHECK(buf.alloc_view().empty());
+    }
+
+    // 3. Runtime: alloc_enabled implicitly enables memory_enabled, records aligned samples across
+    //    RequestBegin (synced), FuncBegin/FuncEnd, FiberSwitch, RequestEnd, and FPM pool toggles.
+    {
+        Runtime rt;
+        CHECK(rt.init(16, false, true));
+        CHECK(rt.is_memory_enabled());
+        CHECK(rt.is_alloc_enabled());
+
+        rt.on_request_begin(true, Mode::AlwaysOn, 100'000);
+        rt.sync_request_begin_memory(104'096, 0, 0);
+        const uint32_t sym = rt.intern_symbol(0xABC0, "App", "churn", "/app/c.php", 10, 0);
+        rt.on_func_begin(0x100, sym, 0, 104'096, 128, 2);
+        rt.on_fiber_switch(0xF0, 0xF1, 108'192, 4'224, 5);
+        rt.on_fiber_switch(0xF1, 0xF0, 108'192, 8'320, 9);
+        rt.on_func_end(0x100, 0, 104'096, 2'097'280, 100);
+
+        RequestMeta meta{};
+        meta.end_memory_bytes = 104'096;
+        meta.end_alloc_bytes = 2'097'280;
+        meta.end_alloc_count = 100;
+        rt.on_request_end(meta);
+
+        const RuntimeStats st = rt.stats();
+        CHECK(st.memory_enabled);
+        CHECK(st.alloc_enabled);
+        CHECK(st.event_count == 6);
+        CHECK(st.memory_sample_count == 6);
+        CHECK(st.alloc_sample_count == 6);
+        CHECK(rt.buffer().memory_view()[0] == 104'096);
+        CHECK(rt.buffer().alloc_view()[0].alloc_bytes == 0);
+        CHECK(rt.buffer().alloc_view()[1].alloc_bytes == 128);
+        CHECK(rt.buffer().alloc_view()[2].alloc_bytes == 4'224);
+        CHECK(rt.buffer().alloc_view()[3].alloc_bytes == 8'320);
+        CHECK(rt.buffer().alloc_view()[4].alloc_bytes == 2'097'280);
+        CHECK(rt.buffer().alloc_view()[5].alloc_bytes == 2'097'280);
+        CHECK(rt.buffer().alloc_view()[5].alloc_count == 100);
+
+        // Pool toggle: turn alloc off, keep memory off -> both side buffers freed cleanly.
+        CHECK(rt.set_alloc_enabled(false));
+        CHECK(rt.set_memory_enabled(false));
+        CHECK(!rt.is_alloc_enabled());
+        CHECK(!rt.is_memory_enabled());
+        rt.on_request_begin(true, Mode::AlwaysOn);
+        rt.on_request_end();
+        CHECK(rt.stats().event_count == 2);
+        CHECK(rt.stats().memory_sample_count == 0);
+        CHECK(rt.stats().alloc_sample_count == 0);
+
+        // Toggle alloc back on dynamically.
+        CHECK(rt.set_alloc_enabled(true));
+        CHECK(rt.is_alloc_enabled());
+        CHECK(rt.is_memory_enabled());
+        rt.on_request_begin(true, Mode::AlwaysOn, 50'000);
+        rt.on_request_end(meta);
+        CHECK(rt.stats().event_count == 2);
+        CHECK(rt.stats().memory_sample_count == 2);
+        CHECK(rt.stats().alloc_sample_count == 2);
+
+        rt.shutdown();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -5862,6 +5982,7 @@ int main() {
     test_distributed_tracing_w3c_and_v8_codec();
     test_ck26_assertion_engine();
     test_ck26_2_batch_and_budgets();
+    test_alloc_tracking_side_buffer_and_runtime();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }

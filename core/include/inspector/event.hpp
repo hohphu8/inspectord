@@ -46,4 +46,18 @@ static_assert(offsetof(Event, flags) == 15);
 static_assert(std::is_trivially_copyable_v<Event>, "Event must be trivially copyable");
 static_assert(std::is_standard_layout_v<Event>, "Event must have standard layout");
 
+// Optional per-event allocator-level snapshot stored in a separate side buffer
+// when inspector.alloc_tracking=1 (keeps Event strictly at 16 bytes).
+struct AllocSample {
+    uint64_t alloc_bytes;
+    uint64_t alloc_count;
+};
+
+static_assert(sizeof(AllocSample) == 16, "AllocSample must be exactly 16 bytes");
+static_assert(alignof(AllocSample) == 8, "AllocSample must be 8-byte aligned");
+static_assert(offsetof(AllocSample, alloc_bytes) == 0);
+static_assert(offsetof(AllocSample, alloc_count) == 8);
+static_assert(std::is_trivially_copyable_v<AllocSample>, "AllocSample must be trivially copyable");
+static_assert(std::is_standard_layout_v<AllocSample>, "AllocSample must have standard layout");
+
 }  // namespace inspector

@@ -16,6 +16,8 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_inspector_traceparent, 0, 0, IS_
 ZEND_END_ARG_INFO()
 
 #define arginfo_inspector_trace_context arginfo_inspector_status
+#define arginfo_inspector_alloc_stats arginfo_inspector_status
+#define arginfo_inspector_alloc_samples arginfo_inspector_status
 
 ZEND_FUNCTION(inspector_status);
 ZEND_FUNCTION(inspector_events);
@@ -26,6 +28,8 @@ ZEND_FUNCTION(inspector_redis_commands);
 ZEND_FUNCTION(inspector_trigger);
 ZEND_FUNCTION(inspector_traceparent);
 ZEND_FUNCTION(inspector_trace_context);
+ZEND_FUNCTION(inspector_alloc_stats);
+ZEND_FUNCTION(inspector_alloc_samples);
 
 static const zend_function_entry ext_functions[] = {
     ZEND_FE(inspector_status, arginfo_inspector_status)
@@ -37,5 +41,7 @@ static const zend_function_entry ext_functions[] = {
     ZEND_FE(inspector_trigger, arginfo_inspector_trigger)
     ZEND_FE(inspector_traceparent, arginfo_inspector_traceparent)
     ZEND_FE(inspector_trace_context, arginfo_inspector_trace_context)
+    ZEND_FE(inspector_alloc_stats, arginfo_inspector_alloc_stats)
+    ZEND_FE(inspector_alloc_samples, arginfo_inspector_alloc_samples)
     ZEND_FE_END
 };

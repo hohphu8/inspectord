@@ -16,10 +16,11 @@ class EventBuffer {
 public:
     EventBuffer() noexcept = default;
 
-    bool allocate(size_t capacity, bool with_memory = false) noexcept {
+    bool allocate(size_t capacity, bool with_memory = false, bool with_alloc = false) noexcept {
         if (capacity == 0) {
             storage_.reset();
             memory_storage_.reset();
+            alloc_storage_.reset();
             capacity_ = 0;
             cursor_ = 0;
             dropped_ = 0;
@@ -39,8 +40,17 @@ public:
             }
         }
 
+        std::unique_ptr<AllocSample[]> alloc_samples;
+        if (with_alloc) {
+            alloc_samples.reset(new (std::nothrow) AllocSample[capacity]);
+            if (!alloc_samples) {
+                return false;
+            }
+        }
+
         storage_ = std::move(mem);
         memory_storage_ = std::move(mem_samples);
+        alloc_storage_ = std::move(alloc_samples);
         capacity_ = capacity;
         cursor_ = 0;
         dropped_ = 0;
@@ -57,6 +67,18 @@ public:
         }
         memory_storage_.reset(new (std::nothrow) int64_t[capacity_]);
         return memory_storage_ != nullptr;
+    }
+
+    bool set_alloc_enabled(bool enabled) noexcept {
+        if (!enabled) {
+            alloc_storage_.reset();
+            return true;
+        }
+        if (alloc_storage_ || capacity_ == 0) {
+            return true;
+        }
+        alloc_storage_.reset(new (std::nothrow) AllocSample[capacity_]);
+        return alloc_storage_ != nullptr;
     }
 
     bool push(const Event& event) noexcept {
@@ -81,6 +103,39 @@ public:
         return true;
     }
 
+    bool push_with_memory_alloc(const Event& event,
+                                int64_t memory_bytes,
+                                uint64_t alloc_bytes,
+                                uint64_t alloc_count) noexcept {
+        if (cursor_ >= capacity_) {
+            ++dropped_;
+            return false;
+        }
+        storage_[cursor_] = event;
+        if (memory_storage_) {
+            memory_storage_[cursor_] = memory_bytes;
+        }
+        if (alloc_storage_) {
+            alloc_storage_[cursor_] = AllocSample{alloc_bytes, alloc_count};
+        }
+        ++cursor_;
+        return true;
+    }
+
+    void update_first_memory_alloc(int64_t memory_bytes,
+                                   uint64_t alloc_bytes,
+                                   uint64_t alloc_count) noexcept {
+        if (cursor_ == 0) {
+            return;
+        }
+        if (memory_storage_) {
+            memory_storage_[0] = memory_bytes;
+        }
+        if (alloc_storage_) {
+            alloc_storage_[0] = AllocSample{alloc_bytes, alloc_count};
+        }
+    }
+
     void reset() noexcept {
         cursor_ = 0;
         dropped_ = 0;
@@ -91,6 +146,7 @@ public:
     [[nodiscard]] uint64_t dropped() const noexcept { return dropped_; }
     [[nodiscard]] bool truncated() const noexcept { return dropped_ > 0; }
     [[nodiscard]] bool has_memory() const noexcept { return memory_storage_ != nullptr; }
+    [[nodiscard]] bool has_alloc() const noexcept { return alloc_storage_ != nullptr; }
 
     [[nodiscard]] std::span<const Event> view() const noexcept {
         if (!storage_) {
@@ -106,9 +162,17 @@ public:
         return std::span<const int64_t>(memory_storage_.get(), cursor_);
     }
 
+    [[nodiscard]] std::span<const AllocSample> alloc_view() const noexcept {
+        if (!alloc_storage_) {
+            return {};
+        }
+        return std::span<const AllocSample>(alloc_storage_.get(), cursor_);
+    }
+
 private:
     std::unique_ptr<Event[]> storage_;
     std::unique_ptr<int64_t[]> memory_storage_;
+    std::unique_ptr<AllocSample[]> alloc_storage_;
     size_t capacity_ = 0;
     size_t cursor_ = 0;
     uint64_t dropped_ = 0;

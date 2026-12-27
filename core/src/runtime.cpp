@@ -14,17 +14,20 @@
 
 namespace inspector {
 
-bool Runtime::init(uint32_t buffer_capacity, bool memory_enabled) noexcept {
-    if (!buffer_.allocate(buffer_capacity, memory_enabled)) {
+bool Runtime::init(uint32_t buffer_capacity, bool memory_enabled, bool alloc_enabled) noexcept {
+    const bool eff_mem = memory_enabled || alloc_enabled;
+    if (!buffer_.allocate(buffer_capacity, eff_mem, alloc_enabled)) {
         initialized_ = false;
         memory_enabled_ = false;
+        alloc_enabled_ = false;
         return false;
     }
 
     if (!symbols_.reserve()) {
-        (void)buffer_.allocate(0, false);
+        (void)buffer_.allocate(0, false, false);
         initialized_ = false;
         memory_enabled_ = false;
+        alloc_enabled_ = false;
         return false;
     }
 
@@ -73,7 +76,8 @@ bool Runtime::init(uint32_t buffer_capacity, bool memory_enabled) noexcept {
     manual_triggered_ = false;
     request_active_ = false;
     trace_incomplete_ = false;
-    memory_enabled_ = memory_enabled;
+    memory_enabled_ = eff_mem;
+    alloc_enabled_ = alloc_enabled;
     initialized_ = true;
     return true;
 }
@@ -105,7 +109,7 @@ uint64_t Runtime::next_random_u64() noexcept {
 }
 
 void Runtime::shutdown() noexcept {
-    (void)buffer_.allocate(0, false);
+    (void)buffer_.allocate(0, false, false);
     symbols_.reset();
     fiber_stacks_.clear();
     fiber_stacks_.shrink_to_fit();
@@ -140,6 +144,7 @@ void Runtime::shutdown() noexcept {
     request_active_ = false;
     trace_incomplete_ = false;
     memory_enabled_ = false;
+    alloc_enabled_ = false;
     initialized_ = false;
 }
 
@@ -148,15 +153,48 @@ bool Runtime::set_memory_enabled(bool enabled) noexcept {
         memory_enabled_ = false;
         return false;
     }
-    if (enabled == memory_enabled_) {
+    const bool effective = enabled || alloc_enabled_;
+    if (effective == memory_enabled_) {
         return true;
     }
-    if (!buffer_.set_memory_enabled(enabled)) {
+    if (!buffer_.set_memory_enabled(effective)) {
         memory_enabled_ = false;
         return false;
     }
-    memory_enabled_ = enabled && (buffer_.capacity() == 0 || buffer_.has_memory());
+    memory_enabled_ = effective && (buffer_.capacity() == 0 || buffer_.has_memory());
     return true;
+}
+
+bool Runtime::set_alloc_enabled(bool enabled) noexcept {
+    if (!initialized_) {
+        alloc_enabled_ = false;
+        return false;
+    }
+    if (enabled) {
+        if (!buffer_.set_memory_enabled(true)) {
+            alloc_enabled_ = false;
+            return false;
+        }
+        if (!buffer_.set_alloc_enabled(true)) {
+            alloc_enabled_ = false;
+            return false;
+        }
+        memory_enabled_ = (buffer_.capacity() == 0 || buffer_.has_memory());
+        alloc_enabled_ = (buffer_.capacity() == 0 || (buffer_.has_alloc() && buffer_.has_memory()));
+        return alloc_enabled_;
+    }
+    (void)buffer_.set_alloc_enabled(false);
+    alloc_enabled_ = false;
+    return true;
+}
+
+void Runtime::sync_request_begin_memory(int64_t start_memory_bytes,
+                                        uint64_t start_alloc_bytes,
+                                        uint64_t start_alloc_count) noexcept {
+    if (!initialized_ || !request_active_ || buffer_.size() != 1) {
+        return;
+    }
+    buffer_.update_first_memory_alloc(start_memory_bytes, start_alloc_bytes, start_alloc_count);
 }
 
 void Runtime::on_request_begin(bool enabled, Mode mode, int64_t start_memory_bytes) noexcept {
@@ -236,7 +274,9 @@ void Runtime::on_request_begin(bool enabled, Mode mode, int64_t start_memory_byt
         .type = EventType::RequestBegin,
         .flags = static_cast<uint8_t>(EventFlags::None),
     };
-    if (memory_enabled_) {
+    if (alloc_enabled_) {
+        buffer_.push_with_memory_alloc(begin_ev, start_memory_bytes, 0, 0);
+    } else if (memory_enabled_) {
         buffer_.push_with_memory(begin_ev, start_memory_bytes);
     } else {
         buffer_.push(begin_ev);
@@ -383,7 +423,10 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
         .type = EventType::RequestEnd,
         .flags = end_flags,
     };
-    if (memory_enabled_) {
+    if (alloc_enabled_) {
+        buffer_.push_with_memory_alloc(
+            end_ev, meta.end_memory_bytes, meta.end_alloc_bytes, meta.end_alloc_count);
+    } else if (memory_enabled_) {
         buffer_.push_with_memory(end_ev, meta.end_memory_bytes);
     } else {
         buffer_.push(end_ev);
@@ -1515,7 +1558,11 @@ Runtime::FiberStack* Runtime::find_or_create_fiber(uintptr_t ctx) noexcept {
     }
 }
 
-void Runtime::on_fiber_switch(uintptr_t from_ctx, uintptr_t to_ctx, int64_t memory_bytes) noexcept {
+void Runtime::on_fiber_switch(uintptr_t from_ctx,
+                              uintptr_t to_ctx,
+                              int64_t memory_bytes,
+                              uint64_t alloc_bytes,
+                              uint64_t alloc_count) noexcept {
     if (!is_func_tracing_active() || fiber_stacks_.empty()) {
         return;
     }
@@ -1545,7 +1592,9 @@ void Runtime::on_fiber_switch(uintptr_t from_ctx, uintptr_t to_ctx, int64_t memo
         .type = EventType::FiberSwitch,
         .flags = static_cast<uint8_t>(EventFlags::None),
     };
-    if (memory_enabled_) {
+    if (alloc_enabled_) {
+        buffer_.push_with_memory_alloc(sw_ev, memory_bytes, alloc_bytes, alloc_count);
+    } else if (memory_enabled_) {
         buffer_.push_with_memory(sw_ev, memory_bytes);
     } else {
         buffer_.push(sw_ev);
@@ -1570,7 +1619,9 @@ void Runtime::on_fiber_destroy(uintptr_t ctx) noexcept {
 void Runtime::on_func_begin(uintptr_t frame_ptr,
                             uint32_t symbol_id,
                             uint8_t flags,
-                            int64_t memory_bytes) noexcept {
+                            int64_t memory_bytes,
+                            uint64_t alloc_bytes,
+                            uint64_t alloc_count) noexcept {
     if (!is_func_tracing_active() || fiber_stacks_.empty()) {
         return;
     }
@@ -1598,7 +1649,9 @@ void Runtime::on_func_begin(uintptr_t frame_ptr,
         .type = EventType::FuncBegin,
         .flags = flags,
     };
-    if (memory_enabled_) {
+    if (alloc_enabled_) {
+        buffer_.push_with_memory_alloc(ev, memory_bytes, alloc_bytes, alloc_count);
+    } else if (memory_enabled_) {
         buffer_.push_with_memory(ev, memory_bytes);
     } else {
         buffer_.push(ev);
@@ -1607,7 +1660,9 @@ void Runtime::on_func_begin(uintptr_t frame_ptr,
 
 void Runtime::on_func_end(uintptr_t frame_ptr,
                           uint8_t extra_flags,
-                          int64_t memory_bytes) noexcept {
+                          int64_t memory_bytes,
+                          uint64_t alloc_bytes,
+                          uint64_t alloc_count) noexcept {
     if (!is_func_tracing_active() || fiber_stacks_.empty()) {
         return;
     }
@@ -1639,7 +1694,9 @@ void Runtime::on_func_end(uintptr_t frame_ptr,
         .type = EventType::FuncEnd,
         .flags = static_cast<uint8_t>(frame.flags | extra_flags),
     };
-    if (memory_enabled_) {
+    if (alloc_enabled_) {
+        buffer_.push_with_memory_alloc(ev, memory_bytes, alloc_bytes, alloc_count);
+    } else if (memory_enabled_) {
         buffer_.push_with_memory(ev, memory_bytes);
     } else {
         buffer_.push(ev);
@@ -1662,6 +1719,7 @@ RuntimeStats Runtime::stats() const noexcept {
         .redis_count = static_cast<uint64_t>(redis_commands_.size()),
         .dropped_redis = dropped_redis_,
         .memory_sample_count = static_cast<uint64_t>(buffer_.memory_view().size()),
+        .alloc_sample_count = static_cast<uint64_t>(buffer_.alloc_view().size()),
         .socket_sent_count = socket_sent_count_,
         .socket_failed_count = socket_failed_count_,
         .suppressed_count = suppressed_count_,
@@ -1673,6 +1731,7 @@ RuntimeStats Runtime::stats() const noexcept {
         .incomplete = trace_incomplete_ || (buffer_.dropped() > 0) || (dropped_queries_ > 0) ||
                       (dropped_http_ > 0) || (dropped_errors_ > 0) || (dropped_redis_ > 0),
         .memory_enabled = memory_enabled_,
+        .alloc_enabled = alloc_enabled_,
         .head_triggered = head_decision_.head_triggered,
         .sampled = head_decision_.sampled,
         .excluded_by_uri = head_decision_.excluded_by_uri,

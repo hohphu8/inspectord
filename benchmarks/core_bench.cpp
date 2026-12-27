@@ -76,18 +76,50 @@ void bench_event_buffer_push() {
         std::printf("EventBuffer::push [mem=on ] (5M ev):    %.2f ns/event\n",
                     static_cast<double>(dt) / total_ops);
     }
+
+    {
+        inspector::EventBuffer buf;
+        buf.allocate(kCap, true, true);
+        const uint64_t t0 = inspector::monotonic_now_ns();
+        for (size_t r = 0; r < kRounds; ++r) {
+            buf.reset();
+            for (size_t i = 0; i < kCap; ++i) {
+                buf.push_with_memory_alloc(
+                    ev, static_cast<int64_t>(1'048'576 + i * 64), i * 128, i);
+            }
+        }
+        const uint64_t dt = inspector::monotonic_now_ns() - t0;
+        g_sink = buf.alloc_view().size();
+        std::printf("EventBuffer::push [alloc  ] (5M ev):    %.2f ns/event\n",
+                    static_cast<double>(dt) / total_ops);
+    }
 }
 
 void bench_runtime_begin_end_pair() {
     constexpr uint32_t kCalls = 200'000;
-    for (const bool mem_on : {false, true}) {
+    struct ModeCase {
+        const char* label;
+        bool mem_on;
+        bool alloc_on;
+    };
+    const ModeCase cases[] = {
+        {"off", false, false},
+        {"mem", true, false},
+        {"alloc", true, true},
+    };
+    for (const auto& c : cases) {
         inspector::Runtime rt;
-        rt.init(kCalls * 2 + 16, mem_on);
+        rt.init(kCalls * 2 + 16, c.mem_on, c.alloc_on);
         rt.on_request_begin(true, inspector::Mode::AlwaysOn, 1'048'576);
         const uint32_t sym = rt.intern_symbol(0x1000, "App", "work", "/app/a.php", 1, 0);
 
         const uint64_t t0 = inspector::monotonic_now_ns();
-        if (mem_on) {
+        if (c.alloc_on) {
+            for (uint32_t i = 0; i < kCalls; ++i) {
+                rt.on_func_begin(0xAAA0, sym, 0, 1'048'576 + static_cast<int64_t>(i), i * 128ULL, i * 2ULL);
+                rt.on_func_end(0xAAA0, 0, 1'048'576 + static_cast<int64_t>(i) + 64, i * 128ULL + 64ULL, i * 2ULL + 1ULL);
+            }
+        } else if (c.mem_on) {
             for (uint32_t i = 0; i < kCalls; ++i) {
                 rt.on_func_begin(0xAAA0, sym, 0, 1'048'576 + static_cast<int64_t>(i));
                 rt.on_func_end(0xAAA0, 0, 1'048'576 + static_cast<int64_t>(i) + 64);
@@ -102,8 +134,8 @@ void bench_runtime_begin_end_pair() {
         rt.on_request_end();
         g_sink = rt.stats().event_count;
 
-        std::printf("Runtime begin+end [mem=%-3s] (200k):     %.2f ns/call (%.2f ns/event)\n",
-                    mem_on ? "on" : "off",
+        std::printf("Runtime begin+end [%-5s] (200k):       %.2f ns/call (%.2f ns/event)\n",
+                    c.label,
                     static_cast<double>(dt) / static_cast<double>(kCalls),
                     static_cast<double>(dt) / static_cast<double>(kCalls * 2));
         rt.shutdown();

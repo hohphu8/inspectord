@@ -13,6 +13,7 @@ ZEND_TSRMLS_CACHE_EXTERN()
 ZEND_BEGIN_MODULE_GLOBALS(inspector)
     bool enabled;
     bool memory_enabled;
+    bool alloc_tracking;
     char *mode;
     char *socket;
     char *trace_dir;

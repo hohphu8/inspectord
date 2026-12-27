@@ -24,6 +24,14 @@ static bool g_observer_registered = false;
 static bool g_in_internal_probe = false;
 static bool g_req_active = false;
 static bool g_req_memory_enabled = false;
+static bool g_req_alloc_enabled = false;
+static zend_mm_heap *g_mm_heap = NULL;
+static bool g_mm_installed = false;
+static uint64_t g_alloc_bytes = 0;
+static uint64_t g_alloc_count = 0;
+static uint64_t g_freed_bytes = 0;
+static uint64_t g_free_count = 0;
+static int64_t g_alloc_start_mem = 0;
 static uint32_t g_curl_exec_depth = 0;
 static const zend_function *g_curl_exec_fn = NULL;
 static uint32_t g_curl_multi_exec_depth = 0;
@@ -1035,6 +1043,169 @@ static void inspector_on_fcall_end(zend_execute_data *ex, zval *retval)
     inspector_bridge_func_end((uintptr_t)ex, extra_flags);
 }
 
+#if PHP_VERSION_ID < 80400
+/* Older ZendMM cannot dispatch zend_mm_gc() through a custom heap.
+ * Keep native cache reclamation available on allocation pressure. */
+static inline void inspector_mm_legacy_resume(void);
+#endif
+
+static void *inspector_mm_alloc(size_t size ZEND_FILE_LINE_DC ZEND_FILE_LINE_ORIG_DC)
+{
+    const size_t before = zend_memory_usage(0);
+#if PHP_VERSION_ID < 80400
+    zend_mm_set_custom_handlers(g_mm_heap, NULL, NULL, NULL);
+#endif
+    void *ptr = _zend_mm_alloc(g_mm_heap, size ZEND_FILE_LINE_RELAY_CC ZEND_FILE_LINE_ORIG_RELAY_CC);
+#if PHP_VERSION_ID < 80400
+    inspector_mm_legacy_resume();
+#endif
+    if (EXPECTED(ptr != NULL)) {
+        const size_t after = zend_memory_usage(0);
+        if (EXPECTED(after > before)) {
+            g_alloc_bytes += (uint64_t)(after - before);
+        }
+        ++g_alloc_count;
+    }
+    return ptr;
+}
+
+static void inspector_mm_free(void *ptr ZEND_FILE_LINE_DC ZEND_FILE_LINE_ORIG_DC)
+{
+    if (UNEXPECTED(ptr == NULL)) {
+        return;
+    }
+    const size_t before = zend_memory_usage(0);
+    _zend_mm_free(g_mm_heap, ptr ZEND_FILE_LINE_RELAY_CC ZEND_FILE_LINE_ORIG_RELAY_CC);
+    const size_t after = zend_memory_usage(0);
+    if (EXPECTED(before > after)) {
+        g_freed_bytes += (uint64_t)(before - after);
+    }
+    ++g_free_count;
+}
+
+static void *inspector_mm_realloc(void *ptr, size_t size ZEND_FILE_LINE_DC ZEND_FILE_LINE_ORIG_DC)
+{
+    if (UNEXPECTED(ptr == NULL)) {
+        return inspector_mm_alloc(size ZEND_FILE_LINE_RELAY_CC ZEND_FILE_LINE_ORIG_RELAY_CC);
+    }
+    const size_t before = zend_memory_usage(0);
+#if PHP_VERSION_ID < 80400
+    zend_mm_set_custom_handlers(g_mm_heap, NULL, NULL, NULL);
+#endif
+    void *out = _zend_mm_realloc(g_mm_heap, ptr, size ZEND_FILE_LINE_RELAY_CC ZEND_FILE_LINE_ORIG_RELAY_CC);
+#if PHP_VERSION_ID < 80400
+    inspector_mm_legacy_resume();
+#endif
+    const size_t after = zend_memory_usage(0);
+    if (after > before) {
+        g_alloc_bytes += (uint64_t)(after - before);
+        ++g_alloc_count;
+    } else if (before > after) {
+        g_freed_bytes += (uint64_t)(before - after);
+        ++g_free_count;
+    }
+    return out;
+}
+
+#if PHP_VERSION_ID >= 80400
+static void inspector_mm_shutdown(bool full_shutdown, bool silent);
+
+static size_t inspector_mm_gc(void)
+{
+    if (UNEXPECTED(g_mm_heap == NULL)) {
+        return 0;
+    }
+    zend_mm_set_custom_handlers_ex(g_mm_heap, NULL, NULL, NULL, NULL, NULL);
+    const size_t freed = zend_mm_gc(g_mm_heap);
+    if (g_mm_installed && g_mm_heap != NULL) {
+        zend_mm_set_custom_handlers_ex(
+            g_mm_heap,
+            inspector_mm_alloc,
+            inspector_mm_free,
+            inspector_mm_realloc,
+            inspector_mm_gc,
+            inspector_mm_shutdown);
+    }
+    return freed;
+}
+
+static void inspector_mm_shutdown(bool full_shutdown, bool silent)
+{
+    zend_mm_heap *heap = g_mm_heap;
+    g_mm_installed = false;
+    g_mm_heap = NULL;
+    g_req_alloc_enabled = false;
+    if (heap != NULL) {
+        zend_mm_set_custom_handlers_ex(heap, NULL, NULL, NULL, NULL, NULL);
+        zend_mm_shutdown(heap, full_shutdown, silent);
+    }
+}
+#endif
+
+static bool inspector_mm_install(void)
+{
+    if (g_mm_installed) {
+        return true;
+    }
+    if (!is_zend_mm()) {
+        return false;
+    }
+    zend_mm_heap *heap = zend_mm_get_heap();
+    if (heap == NULL || zend_mm_is_custom_heap(heap)) {
+        return false;
+    }
+    g_mm_heap = heap;
+    g_alloc_bytes = 0;
+    g_alloc_count = 0;
+    g_freed_bytes = 0;
+    g_free_count = 0;
+    g_alloc_start_mem = (int64_t)zend_memory_usage(0);
+    g_mm_installed = true;
+#if PHP_VERSION_ID >= 80400
+    zend_mm_set_custom_handlers_ex(
+        heap,
+        inspector_mm_alloc,
+        inspector_mm_free,
+        inspector_mm_realloc,
+        inspector_mm_gc,
+        inspector_mm_shutdown);
+#else
+    zend_mm_set_custom_handlers(
+        heap,
+        inspector_mm_alloc,
+        inspector_mm_free,
+        inspector_mm_realloc);
+#endif
+    return true;
+}
+
+static void inspector_mm_uninstall(void)
+{
+    if (!g_mm_installed || g_mm_heap == NULL) {
+        g_mm_installed = false;
+        g_mm_heap = NULL;
+        return;
+    }
+    zend_mm_heap *heap = g_mm_heap;
+    g_mm_installed = false;
+    g_mm_heap = NULL;
+    if (zend_mm_is_custom_heap(heap)) {
+        void *(*cur_alloc)(size_t ZEND_FILE_LINE_DC ZEND_FILE_LINE_ORIG_DC) = NULL;
+        void (*cur_free)(void *ZEND_FILE_LINE_DC ZEND_FILE_LINE_ORIG_DC) = NULL;
+        void *(*cur_realloc)(void *, size_t ZEND_FILE_LINE_DC ZEND_FILE_LINE_ORIG_DC) = NULL;
+        zend_mm_get_custom_handlers(heap, &cur_alloc, &cur_free, &cur_realloc);
+        if (cur_alloc == inspector_mm_alloc &&
+            cur_free == inspector_mm_free &&
+            cur_realloc == inspector_mm_realloc) {
+#if PHP_VERSION_ID >= 80400
+            zend_mm_set_custom_handlers_ex(heap, NULL, NULL, NULL, NULL, NULL);
+#else
+            zend_mm_set_custom_handlers(heap, NULL, NULL, NULL);
+#endif
+        }
+    }
+}
+
 static void inspector_on_fcall_begin_mem(zend_execute_data *ex)
 {
     if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
@@ -1053,6 +1224,9 @@ static void inspector_on_fcall_begin_mem(zend_execute_data *ex)
     }
 
     const int64_t mem_bytes = (int64_t)zend_memory_usage(0);
+    const bool track_alloc = g_req_alloc_enabled;
+    const uint64_t alloc_bytes = track_alloc ? g_alloc_bytes : 0;
+    const uint64_t alloc_count = track_alloc ? g_alloc_count : 0;
     const bool is_internal = (func->type == ZEND_INTERNAL_FUNCTION);
     const uint8_t flags = is_internal ? INSPECTOR_FLAG_INTERNAL : INSPECTOR_FLAG_NONE;
 
@@ -1060,7 +1234,12 @@ static void inspector_on_fcall_begin_mem(zend_execute_data *ex)
         ? (uintptr_t)func->op_array.opcodes
         : (uintptr_t)func;
 
-    if (EXPECTED(inspector_bridge_try_func_begin_mem((uintptr_t)ex, key, flags, mem_bytes))) {
+    if (track_alloc) {
+        if (EXPECTED(inspector_bridge_try_func_begin_alloc(
+                (uintptr_t)ex, key, flags, mem_bytes, alloc_bytes, alloc_count))) {
+            return;
+        }
+    } else if (EXPECTED(inspector_bridge_try_func_begin_mem((uintptr_t)ex, key, flags, mem_bytes))) {
         return;
     }
 
@@ -1097,7 +1276,12 @@ static void inspector_on_fcall_begin_mem(zend_execute_data *ex)
         return;
     }
 
-    inspector_bridge_func_begin_mem((uintptr_t)ex, symbol_id, flags, mem_bytes);
+    if (track_alloc) {
+        inspector_bridge_func_begin_alloc(
+            (uintptr_t)ex, symbol_id, flags, mem_bytes, alloc_bytes, alloc_count);
+    } else {
+        inspector_bridge_func_begin_mem((uintptr_t)ex, symbol_id, flags, mem_bytes);
+    }
 }
 
 static void inspector_on_fcall_end_mem(zend_execute_data *ex, zval *retval)
@@ -1117,7 +1301,12 @@ static void inspector_on_fcall_end_mem(zend_execute_data *ex, zval *retval)
         ? INSPECTOR_FLAG_UNWOUND
         : INSPECTOR_FLAG_NONE;
 
-    inspector_bridge_func_end_mem((uintptr_t)ex, extra_flags, mem_bytes);
+    if (UNEXPECTED(g_req_alloc_enabled)) {
+        inspector_bridge_func_end_alloc(
+            (uintptr_t)ex, extra_flags, mem_bytes, g_alloc_bytes, g_alloc_count);
+    } else {
+        inspector_bridge_func_end_mem((uintptr_t)ex, extra_flags, mem_bytes);
+    }
 }
 
 static inline void inspector_deep_fcall_begin(zend_execute_data *ex)
@@ -1138,6 +1327,43 @@ static inline void inspector_deep_fcall_end(zend_execute_data *ex, zval *retval)
     }
 }
 
+#if PHP_VERSION_ID < 80400
+static inline void inspector_mm_legacy_resume(void)
+{
+    if (EXPECTED(g_mm_installed && g_mm_heap != NULL && !zend_mm_is_custom_heap(g_mm_heap))) {
+        zend_mm_set_custom_handlers(
+            g_mm_heap, inspector_mm_alloc, inspector_mm_free, inspector_mm_realloc);
+    }
+}
+
+/* gc_mem_caches() also needs a native heap for its own duration. */
+static void inspector_legacy_gc_begin(zend_execute_data *ex)
+{
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    if (g_mm_installed && g_mm_heap == zend_mm_get_heap() && zend_mm_is_custom_heap(g_mm_heap)) {
+        void *(*m)(size_t ZEND_FILE_LINE_DC ZEND_FILE_LINE_ORIG_DC) = NULL;
+        void (*f)(void *ZEND_FILE_LINE_DC ZEND_FILE_LINE_ORIG_DC) = NULL;
+        void *(*r)(void *, size_t ZEND_FILE_LINE_DC ZEND_FILE_LINE_ORIG_DC) = NULL;
+        zend_mm_get_custom_handlers(g_mm_heap, &m, &f, &r);
+        if (m == inspector_mm_alloc && f == inspector_mm_free && r == inspector_mm_realloc) {
+            zend_mm_set_custom_handlers(g_mm_heap, NULL, NULL, NULL);
+        }
+    }
+}
+
+static void inspector_legacy_gc_end(zend_execute_data *ex, zval *retval)
+{
+    if (g_mm_installed && g_mm_heap == zend_mm_get_heap() && !zend_mm_is_custom_heap(g_mm_heap)) {
+        inspector_mm_legacy_resume();
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+#endif
+
 static void inspector_noop_begin(zend_execute_data *ex)
 {
     (void)ex;
@@ -1154,7 +1380,11 @@ static void inspector_on_fiber_switch(zend_fiber_context *from, zend_fiber_conte
     if (UNEXPECTED(!inspector_bridge_is_func_tracing_active())) {
         return;
     }
-    if (UNEXPECTED(g_req_memory_enabled)) {
+    if (UNEXPECTED(g_req_alloc_enabled)) {
+        inspector_bridge_fiber_switch_alloc(
+            (uintptr_t)from, (uintptr_t)to,
+            (int64_t)zend_memory_usage(0), g_alloc_bytes, g_alloc_count);
+    } else if (UNEXPECTED(g_req_memory_enabled)) {
         inspector_bridge_fiber_switch_mem((uintptr_t)from, (uintptr_t)to, (int64_t)zend_memory_usage(0));
     } else {
         inspector_bridge_fiber_switch((uintptr_t)from, (uintptr_t)to);
@@ -6414,6 +6644,15 @@ static zend_observer_fcall_handlers inspector_observer_init(zend_execute_data *e
     }
 
     const uint8_t mode = inspector_mode_from_str(INSPECTOR_G(mode));
+#if PHP_VERSION_ID < 80400
+    if (INSPECTOR_G(alloc_tracking) && func->type == ZEND_INTERNAL_FUNCTION &&
+        func->common.scope == NULL &&
+        zend_string_equals_literal_ci(func->common.function_name, "gc_mem_caches")) {
+        handlers.begin = inspector_legacy_gc_begin;
+        handlers.end = inspector_legacy_gc_end;
+        return handlers;
+    }
+#endif
     if (mode == INSPECTOR_MODE_OBSERVER_ONLY) {
         handlers.begin = inspector_noop_begin;
         handlers.end = inspector_noop_end;
@@ -6428,7 +6667,9 @@ static zend_observer_fcall_handlers inspector_observer_init(zend_execute_data *e
              (ZEND_USER_CODE(func->type) && inspector_is_vendor_file(func->op_array.filename)))) {
             handlers.end = inspector_on_exception_string_end;
         } else {
-            handlers.begin = g_req_memory_enabled ? inspector_on_fcall_begin_mem : inspector_on_fcall_begin;
+            const bool use_mem_handlers =
+                g_req_memory_enabled || INSPECTOR_G(memory_enabled) || INSPECTOR_G(alloc_tracking);
+            handlers.begin = use_mem_handlers ? inspector_on_fcall_begin_mem : inspector_on_fcall_begin;
             handlers.end = inspector_on_traced_exception_string_end;
         }
         return handlers;
@@ -6735,7 +6976,9 @@ static zend_observer_fcall_handlers inspector_observer_init(zend_execute_data *e
         }
     }
 
-    if (g_req_memory_enabled) {
+    const bool use_mem_handlers =
+        g_req_memory_enabled || INSPECTOR_G(memory_enabled) || INSPECTOR_G(alloc_tracking);
+    if (use_mem_handlers) {
         handlers.begin = inspector_on_fcall_begin_mem;
         handlers.end = inspector_on_fcall_end_mem;
     } else {
@@ -6811,6 +7054,8 @@ PHP_INI_BEGIN()
         OnUpdateBool, enabled, zend_inspector_globals, inspector_globals)
     STD_PHP_INI_BOOLEAN("inspector.memory_enabled", "0", PHP_INI_SYSTEM,
         OnUpdateBool, memory_enabled, zend_inspector_globals, inspector_globals)
+    STD_PHP_INI_BOOLEAN("inspector.alloc_tracking", "0", PHP_INI_SYSTEM,
+        OnUpdateBool, alloc_tracking, zend_inspector_globals, inspector_globals)
     STD_PHP_INI_ENTRY("inspector.mode", "always_on", PHP_INI_SYSTEM,
         OnUpdateString, mode, zend_inspector_globals, inspector_globals)
     STD_PHP_INI_ENTRY("inspector.socket", "/tmp/php-inspector.sock", PHP_INI_SYSTEM | PHP_INI_PERDIR,
@@ -6864,6 +7109,7 @@ static PHP_GINIT_FUNCTION(inspector)
 #endif
     inspector_globals->enabled = false;
     inspector_globals->memory_enabled = false;
+    inspector_globals->alloc_tracking = false;
     inspector_globals->mode = NULL;
     inspector_globals->socket = NULL;
     inspector_globals->trace_dir = NULL;
@@ -6917,16 +7163,62 @@ PHP_FUNCTION(inspector_trace_context)
     add_assoc_string(return_value, "service_name", tc.service_name);
 }
 
+PHP_FUNCTION(inspector_alloc_stats)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+
+    const bool active = g_req_alloc_enabled && g_mm_installed;
+    const uint64_t alloc_bytes = active ? g_alloc_bytes : 0;
+    const uint64_t alloc_count = active ? g_alloc_count : 0;
+    const uint64_t freed_bytes = active ? g_freed_bytes : 0;
+    const uint64_t free_count = active ? g_free_count : 0;
+    const int64_t net_mem = active ? ((int64_t)zend_memory_usage(0) - g_alloc_start_mem) : 0;
+    const size_t sample_count = inspector_bridge_alloc_sample_count();
+
+    array_init_size(return_value, 7);
+    add_assoc_bool(return_value, "active", active);
+    add_assoc_long(return_value, "alloc_bytes", (zend_long)alloc_bytes);
+    add_assoc_long(return_value, "alloc_count", (zend_long)alloc_count);
+    add_assoc_long(return_value, "freed_bytes", (zend_long)freed_bytes);
+    add_assoc_long(return_value, "free_count", (zend_long)free_count);
+    add_assoc_long(return_value, "net_memory_bytes", (zend_long)net_mem);
+    add_assoc_long(return_value, "sample_count", (zend_long)sample_count);
+}
+
+PHP_FUNCTION(inspector_alloc_samples)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+
+    const size_t count = inspector_bridge_alloc_sample_count();
+    array_init_size(return_value, (uint32_t)count);
+
+    for (size_t i = 0; i < count; ++i) {
+        inspector_alloc_sample_view_t s;
+        if (!inspector_bridge_get_alloc_sample(i, &s)) {
+            break;
+        }
+        zval pair;
+        array_init_size(&pair, 2);
+        add_next_index_long(&pair, (zend_long)s.alloc_bytes);
+        add_next_index_long(&pair, (zend_long)s.alloc_count);
+        add_next_index_zval(return_value, &pair);
+    }
+}
+
 PHP_FUNCTION(inspector_status)
 {
     ZEND_PARSE_PARAMETERS_NONE();
 
+    const bool alloc_active = g_req_alloc_enabled && g_mm_installed;
+    const uint64_t total_alloc_bytes = alloc_active ? g_alloc_bytes : 0;
+    const uint64_t total_alloc_count = alloc_active ? g_alloc_count : 0;
     inspector_stats_t stats;
     inspector_bridge_get_stats(&stats);
 
     array_init(return_value);
     add_assoc_bool(return_value, "enabled", INSPECTOR_G(enabled));
     add_assoc_bool(return_value, "memory_enabled", stats.memory_enabled);
+    add_assoc_bool(return_value, "alloc_tracking", alloc_active && stats.alloc_enabled);
     add_assoc_bool(return_value, "active", stats.active);
     add_assoc_bool(return_value, "recording", stats.active);
     add_assoc_bool(return_value, "incomplete", stats.incomplete);
@@ -6980,6 +7272,9 @@ PHP_FUNCTION(inspector_status)
     add_assoc_long(return_value, "request_count", (zend_long)stats.request_count);
     add_assoc_long(return_value, "event_count", (zend_long)stats.event_count);
     add_assoc_long(return_value, "memory_sample_count", (zend_long)stats.memory_sample_count);
+    add_assoc_long(return_value, "alloc_sample_count", (zend_long)stats.alloc_sample_count);
+    add_assoc_long(return_value, "total_alloc_bytes", (zend_long)total_alloc_bytes);
+    add_assoc_long(return_value, "total_alloc_count", (zend_long)total_alloc_count);
     add_assoc_long(return_value, "dropped_count", (zend_long)stats.dropped_count);
     add_assoc_long(return_value, "symbol_count", (zend_long)stats.symbol_count);
     add_assoc_long(return_value, "query_count", (zend_long)stats.query_count);
@@ -7281,9 +7576,12 @@ PHP_MINIT_FUNCTION(inspector)
     uint32_t capacity = (INSPECTOR_G(buffer_capacity) > 0)
         ? (uint32_t)INSPECTOR_G(buffer_capacity)
         : 0;
-    const bool mem_enabled = INSPECTOR_G(enabled) && INSPECTOR_G(memory_enabled) && is_zend_mm();
+    const bool zend_mm_ok = is_zend_mm();
+    const bool alloc_enabled = INSPECTOR_G(enabled) && INSPECTOR_G(alloc_tracking) && zend_mm_ok;
+    const bool mem_enabled =
+        INSPECTOR_G(enabled) && (INSPECTOR_G(memory_enabled) || alloc_enabled) && zend_mm_ok;
 
-    if (!inspector_bridge_init(capacity, mem_enabled)) {
+    if (!inspector_bridge_init(capacity, mem_enabled, alloc_enabled)) {
         zend_error(E_WARNING, "inspector: failed to allocate event buffer (%u events)", capacity);
         return FAILURE;
     }
@@ -7314,6 +7612,7 @@ PHP_MINIT_FUNCTION(inspector)
 
 PHP_MSHUTDOWN_FUNCTION(inspector)
 {
+    inspector_mm_uninstall();
     inspector_uninstall_curl_setopt_array_wrapper();
     if (g_error_cb_installed) {
         if (zend_error_cb == inspector_error_cb) {
@@ -7366,8 +7665,15 @@ PHP_RINIT_FUNCTION(inspector)
 #endif
 
     uint8_t mode = inspector_mode_from_str(INSPECTOR_G(mode));
+    inspector_mm_uninstall();
     g_req_active = false;
     g_req_memory_enabled = false;
+    g_req_alloc_enabled = false;
+    g_alloc_bytes = 0;
+    g_alloc_count = 0;
+    g_freed_bytes = 0;
+    g_free_count = 0;
+    g_alloc_start_mem = 0;
     g_curl_exec_depth = 0;
     g_curl_exec_fn = NULL;
     g_curl_multi_exec_depth = 0;
@@ -7394,10 +7700,15 @@ PHP_RINIT_FUNCTION(inspector)
     inspector_clear_redis_conns();
     inspector_clear_redis_frames();
 
-    /* Reconcile effective memory buffer per worker so FPM pool php_admin_value
+    /* Reconcile effective memory & allocator buffers per worker so FPM pool php_admin_value
      * overrides and USE_ZEND_ALLOC=0 stay consistent without thrashing allocations. */
-    const bool want_mem_buf = INSPECTOR_G(enabled) && INSPECTOR_G(memory_enabled) && is_zend_mm();
+    const bool zend_mm_ok = is_zend_mm();
+    const bool want_alloc_buf = INSPECTOR_G(enabled) && INSPECTOR_G(alloc_tracking) && zend_mm_ok;
+    const bool want_mem_buf =
+        INSPECTOR_G(enabled) && (INSPECTOR_G(memory_enabled) || want_alloc_buf) && zend_mm_ok;
+    (void)inspector_bridge_set_alloc_enabled(want_alloc_buf);
     (void)inspector_bridge_set_memory_enabled(want_mem_buf);
+    const bool alloc_ready = want_alloc_buf && inspector_bridge_is_alloc_enabled();
     const bool mem_ready = want_mem_buf && inspector_bridge_is_memory_enabled();
 
     inspector_trigger_config_t tcfg;
@@ -7620,6 +7931,20 @@ PHP_RINIT_FUNCTION(inspector)
         g_seen_exceptions_init = true;
         zend_hash_init(&g_redis_conns, 8, NULL, inspector_redis_conn_dtor, 0);
         g_redis_conns_init = true;
+
+        if (alloc_ready) {
+            if (inspector_mm_install()) {
+                g_req_alloc_enabled = true;
+                inspector_bridge_sync_request_begin_memory(g_alloc_start_mem, 0, 0);
+            } else {
+                g_req_alloc_enabled = false;
+                (void)inspector_bridge_set_alloc_enabled(false);
+                if (!INSPECTOR_G(memory_enabled)) {
+                    (void)inspector_bridge_set_memory_enabled(false);
+                    g_req_memory_enabled = false;
+                }
+            }
+        }
     }
 
     return SUCCESS;
@@ -7628,9 +7953,19 @@ PHP_RINIT_FUNCTION(inspector)
 PHP_RSHUTDOWN_FUNCTION(inspector)
 {
     if (!g_req_active) {
+        inspector_mm_uninstall();
         g_req_memory_enabled = false;
+        g_req_alloc_enabled = false;
         return SUCCESS;
     }
+    const bool req_mem = g_req_memory_enabled;
+    const bool req_alloc = g_req_alloc_enabled;
+    const uint64_t end_alloc_bytes = req_alloc ? g_alloc_bytes : 0;
+    const uint64_t end_alloc_count = req_alloc ? g_alloc_count : 0;
+    const int64_t end_mem_pre_clear = req_alloc ? (int64_t)zend_memory_usage(0) : 0;
+    inspector_mm_uninstall();
+    g_req_alloc_enabled = false;
+
     if (EG(exception) != NULL && g_seen_exceptions_init &&
         !inspector_is_exit_exception(EG(exception))) {
         const zend_ulong wkey = zend_object_to_weakref_key(EG(exception));
@@ -7644,7 +7979,6 @@ PHP_RSHUTDOWN_FUNCTION(inspector)
     inspector_clear_redis_frames();
     g_fatal_cand_count = 0;
     g_formatted_exception_idx = -1;
-    const bool req_mem = g_req_memory_enabled;
     g_req_active = false;
     g_req_memory_enabled = false;
     g_curl_exec_depth = 0;
@@ -7689,7 +8023,9 @@ PHP_RSHUTDOWN_FUNCTION(inspector)
     meta.trace_dir = INSPECTOR_G(trace_dir);
     meta.socket_path = INSPECTOR_G(socket);
     meta.peak_memory_bytes = (uint64_t)zend_memory_peak_usage(1);
-    meta.end_memory_bytes = req_mem ? (int64_t)zend_memory_usage(0) : 0;
+    meta.end_memory_bytes = req_alloc ? end_mem_pre_clear : (req_mem ? (int64_t)zend_memory_usage(0) : 0);
+    meta.end_alloc_bytes = end_alloc_bytes;
+    meta.end_alloc_count = end_alloc_count;
     meta.socket_timeout_ms = (int)INSPECTOR_G(socket_timeout_ms);
 
     inspector_bridge_request_end(&meta);

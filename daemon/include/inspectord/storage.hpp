@@ -7,6 +7,8 @@
 #include <vector>
 
 #include "inspector/analyzer.hpp"
+#include "inspector/batch_engine.hpp"
+#include "inspector/budget_config.hpp"
 #include "inspector/trace_format.hpp"
 
 struct sqlite3;
@@ -16,6 +18,7 @@ namespace inspectord {
 struct StoredTraceSummary {
     int64_t id = 0;
     uint32_t pid = 0;
+    uint16_t trace_version = 0;
     uint8_t mode = 0;
     uint8_t flags = 0;
     std::string method;
@@ -159,6 +162,16 @@ struct TrendBucket {
     uint64_t avg_redis_ns = 0;
 };
 
+struct EndpointBudgetStatus {
+    bool matched = false;
+    std::string route;
+    inspector::AssertionStatus status = inspector::AssertionStatus::Pass;
+    uint32_t passed = 0;
+    uint32_t failed = 0;
+    uint32_t inconclusive = 0;
+    std::vector<inspector::AssertionOutcome> results;
+};
+
 struct EndpointTrendRow {
     std::string endpoint;
     std::string method;
@@ -185,6 +198,7 @@ struct EndpointTrendRow {
     int64_t last_trace_id = 0;
     int64_t slowest_trace_id = 0;
     int64_t last_seen_at = 0;
+    EndpointBudgetStatus budget;
 };
 
 struct TopSqlTrendRow {
@@ -252,6 +266,8 @@ struct TrendsResult {
     std::vector<TopRedisTrendRow> top_redis;
     std::vector<StoredTraceSummary> slowest_traces;
     std::vector<StoredTraceSummary> recent_traces;
+    bool budgets_configured = false;
+    inspector::BudgetReport budget_report;
 };
 
 struct DistributedOutboundLink {
@@ -338,7 +354,10 @@ public:
     bool set_trace_pinned(int64_t trace_id, bool pinned, bool* found_out = nullptr);
     bool clear_traces(bool include_pinned = false);
     [[nodiscard]] StorageMetrics get_metrics() const;
-    [[nodiscard]] TrendsResult get_trends(const TrendsQuery& query) const;
+    [[nodiscard]] TrendsResult get_trends(
+        const TrendsQuery& query,
+        const inspector::BudgetConfig* budgets = nullptr,
+        std::string_view budgets_path = {}) const;
     CleanupStats enforce_retention(const RetentionPolicy& policy,
                                    int64_t now_epoch_sec = 0,
                                    std::vector<int64_t>* deleted_ids_out = nullptr);

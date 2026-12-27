@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "inspector/budget_config.hpp"
 #include "inspectord/storage.hpp"
 
 namespace inspectord {
@@ -48,6 +49,7 @@ public:
         cleanup_handler_ = std::move(handler);
     }
     void set_retention_policy(const RetentionPolicy& policy);
+    void set_budget_config(const std::string& path, const inspector::BudgetConfig& config);
     void set_cleanup_stats_provider(std::function<CleanupStats()> provider) {
         cleanup_stats_provider_ = std::move(provider);
     }
@@ -72,6 +74,9 @@ private:
     std::deque<std::string> pending_sse_;
     mutable std::mutex policy_mu_;
     RetentionPolicy retention_policy_{};
+    bool has_budget_config_ = false;
+    std::string budget_config_path_;
+    inspector::BudgetConfig budget_config_{};
     CleanupStats standalone_cleanup_stats_{};
     std::function<bool(bool)> clear_handler_;
     std::function<bool(CleanupStats*)> cleanup_handler_;

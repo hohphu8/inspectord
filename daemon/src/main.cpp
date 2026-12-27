@@ -14,6 +14,7 @@
 #include <string_view>
 #include <thread>
 
+#include "inspector/budget_config.hpp"
 #include "inspectord/http_server.hpp"
 #include "inspectord/server.hpp"
 #include "inspectord/storage.hpp"
@@ -30,11 +31,12 @@ void print_usage(const char* prog) {
     std::fprintf(
         stderr,
         "Usage: %s [--socket <path>] [--db <path>] [--http <host:port>] [--no-http]\n"
-        "          [--ui-dir <dir>] [--max-traces <N>] [--max-db-size <size>]\n"
-        "          [--retention <duration>] [--cleanup-interval <duration>]\n"
+        "          [--ui-dir <dir>] [--budgets <file.yml>] [--max-traces <N>]\n"
+        "          [--max-db-size <size>] [--retention <duration>] [--cleanup-interval <duration>]\n"
         "          [--quiet] [--list [limit]]\n"
         "\n"
-        "Retention options (0 = unlimited):\n"
+        "Budget & retention options (0 = unlimited):\n"
+        "  --budgets <file.yml>         Evaluate route performance budgets in Trends & /api/budgets\n"
         "  --max-traces <N>             Max stored traces (default: 10000)\n"
         "  --max-db-size <size>         Max SQLite DB size, e.g. 512M, 1G (default: 1G)\n"
         "  --retention <duration>       Max trace age, e.g. 30m, 24h, 7d (default: 24h)\n"
@@ -272,6 +274,9 @@ int main(int argc, char** argv) {
     bool quiet = false;
     bool list_mode = false;
     size_t list_limit = 20;
+    std::string budgets_path;
+    bool has_budgets = false;
+    inspector::BudgetConfig budget_config{};
     inspectord::RetentionPolicy retention_policy{};
 
     for (int i = 1; i < argc; ++i) {
@@ -294,6 +299,25 @@ int main(int argc, char** argv) {
             enable_http = false;
         } else if (arg == "--ui-dir" && i + 1 < argc) {
             ui_dir = argv[++i];
+        } else if ((arg == "--budgets" || arg == "--config") && i + 1 < argc) {
+            if (has_budgets) {
+                std::fprintf(stderr, "Error: --budgets may only be specified once\n");
+                return 1;
+            }
+            budgets_path = argv[++i];
+            std::string berr;
+            if (!inspector::load_budget_file(budgets_path, budget_config, berr)) {
+                std::fprintf(stderr, "Invalid --budgets config '%s': %s\n",
+                             budgets_path.c_str(), berr.c_str());
+                return 1;
+            }
+            if (budget_config.routes.empty() && budget_config.default_assertions.empty() &&
+                budget_config.default_compare_assertions.empty()) {
+                std::fprintf(stderr, "Invalid --budgets config '%s': defines no routes or assertions\n",
+                             budgets_path.c_str());
+                return 1;
+            }
+            has_budgets = true;
         } else if (arg == "--max-traces" && i + 1 < argc) {
             const std::string_view val = argv[++i];
             if (!parse_u64_strict(val, retention_policy.max_traces) ||
@@ -432,6 +456,9 @@ int main(int argc, char** argv) {
 
     if (enable_http) {
         http_server.set_retention_policy(retention_policy);
+        if (has_budgets) {
+            http_server.set_budget_config(budgets_path, budget_config);
+        }
         http_server.set_cleanup_stats_provider([&]() { return server.cleanup_stats(); });
         server.set_clear_callback([&]() { http_server.clear_pending_sse(); });
         server.set_storage_callback([&](const inspectord::StorageMetrics& metrics,
@@ -476,6 +503,12 @@ int main(int argc, char** argv) {
                     max_sz.c_str(),
                     max_age.c_str(),
                     interval.c_str());
+        if (has_budgets) {
+            std::printf("budgets: %s (%zu routes, %zu default rules)\n",
+                        budgets_path.c_str(),
+                        budget_config.routes.size(),
+                        budget_config.default_assertions.size());
+        }
         if (enable_http) {
             std::printf("inspector UI at http://%s:%u (ui=%s)\n",
                         http_host.c_str(),

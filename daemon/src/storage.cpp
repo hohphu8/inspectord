@@ -9,13 +9,21 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <limits>
+#include <numeric>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
+#include "inspector/assert_engine.hpp"
+#include "inspector/batch_engine.hpp"
+#include "inspector/budget_config.hpp"
+#include "inspector/diagnosis.hpp"
 #include "inspector/error.hpp"
 #include "inspector/http.hpp"
 #include "inspector/query.hpp"
 #include "inspector/redis.hpp"
+#include "inspector/runtime.hpp"
 #include "inspector/trace_context.hpp"
 
 namespace inspectord {
@@ -1115,6 +1123,378 @@ bool row_has_any_error(const StoredTraceSummary& r) noexcept {
     return r.error_count > 0 || r.query_errors > 0 || r.http_errors > 0 || r.redis_errors > 0;
 }
 
+struct DaemonRat {
+    bool has_exact = false;
+    int64_t num = 0;
+    int64_t den = 1;
+    double val = 0.0;
+};
+
+DaemonRat make_daemon_rat_u64(uint64_t v) noexcept {
+    DaemonRat r;
+    r.val = static_cast<double>(v);
+    if (v <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        r.has_exact = true;
+        r.num = static_cast<int64_t>(v);
+        r.den = 1;
+    }
+    return r;
+}
+
+DaemonRat exact_pct_u64(std::vector<uint64_t> vals, uint64_t pct) {
+    if (vals.empty()) return DaemonRat{};
+    std::sort(vals.begin(), vals.end());
+    if (vals.size() == 1 || pct == 0) return make_daemon_rat_u64(vals.front());
+    if (pct >= 100) return make_daemon_rat_u64(vals.back());
+
+    const uint64_t pos = pct * static_cast<uint64_t>(vals.size() - 1);
+    const size_t lo = static_cast<size_t>(pos / 100ULL);
+    const uint64_t rem = pos % 100ULL;
+    if (rem == 0) return make_daemon_rat_u64(vals[lo]);
+    const uint64_t vlo = vals[lo];
+    const uint64_t vhi = vals[lo + 1];
+    if (vlo == vhi) return make_daemon_rat_u64(vlo);
+
+    const uint64_t g = std::gcd(rem, 100ULL);
+    const uint64_t r_red = rem / g;
+    const uint64_t d_red = 100ULL / g;
+    constexpr uint64_t kMaxI64 = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    const uint64_t diff = vhi - vlo;
+    if (vlo <= kMaxI64 / d_red && diff <= kMaxI64 / r_red) {
+        const uint64_t t1 = vlo * d_red;
+        const uint64_t t2 = diff * r_red;
+        if (t1 <= kMaxI64 - t2) {
+            const uint64_t num = t1 + t2;
+            const uint64_t gg = std::gcd(num, d_red);
+            const int64_t rn = static_cast<int64_t>(num / gg);
+            const int64_t rd = static_cast<int64_t>(d_red / gg);
+            return DaemonRat{true, rn, rd,
+                             rd == 1 ? static_cast<double>(rn)
+                                     : static_cast<double>(rn) / static_cast<double>(rd)};
+        }
+    }
+    const double approx =
+        static_cast<double>(vlo) +
+        (static_cast<double>(diff) * static_cast<double>(rem) / 100.0);
+    return DaemonRat{false, 0, 1, approx};
+}
+
+DaemonRat exact_ratio_pct_u64(uint64_t part, uint64_t total) noexcept {
+    if (total == 0) return DaemonRat{};
+    uint64_t mult = 100ULL;
+    uint64_t den = total;
+    const uint64_t g1 = std::gcd(mult, den);
+    mult /= g1;
+    den /= g1;
+    const uint64_t g2 = std::gcd(part, den);
+    const uint64_t p_red = part / g2;
+    den /= g2;
+    constexpr uint64_t kMaxI64 = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    if (p_red <= kMaxI64 / mult && den > 0 && den <= kMaxI64) {
+        const int64_t rn = static_cast<int64_t>(p_red * mult);
+        const int64_t rd = static_cast<int64_t>(den);
+        return DaemonRat{true, rn, rd,
+                         rd == 1 ? static_cast<double>(rn)
+                                 : static_cast<double>(rn) / static_cast<double>(rd)};
+    }
+    return DaemonRat{false, 0, 1,
+                     (static_cast<double>(part) / static_cast<double>(total)) * 100.0};
+}
+
+bool summary_rule_needs_blob(std::string_view metric, bool any_error_count) noexcept {
+    if (metric.starts_with("net_memory") || metric.starts_with("http_wall") ||
+        metric == "redis_hit_rate" || metric == "redis_n_plus_one" ||
+        metric == "duplicate_queries" || metric == "critical_insights" ||
+        metric == "warning_insights" || metric == "max_impact") {
+        return true;
+    }
+    if ((metric == "errors" || metric == "uncaught_errors" || metric == "error_rate") &&
+        any_error_count) {
+        return true;
+    }
+    return false;
+}
+
+inspector::AssertionOutcome eval_summary_rule(const inspector::AssertionRule& rule,
+                                              const std::vector<const StoredTraceSummary*>& used,
+                                              bool window_truncated) {
+    inspector::AssertionOutcome out;
+    out.rule = rule;
+    const bool signed_disp = inspector::metric_uses_signed_display(rule.metric);
+
+    if (rule.requires_compare) {
+        out.status = inspector::AssertionStatus::Inconclusive;
+        out.actual_display = "N/A";
+        out.reason = "metric '" + rule.metric + "' requires --compare";
+        return out;
+    }
+
+    std::string_view base = rule.metric;
+    uint64_t pct = 50;
+    if (base.ends_with(".p50")) { pct = 50; base.remove_suffix(4); }
+    else if (base.ends_with(".p95")) { pct = 95; base.remove_suffix(4); }
+    else if (base.ends_with(".p99")) { pct = 99; base.remove_suffix(4); }
+    else if (base.ends_with(".max")) { pct = 100; base.remove_suffix(4); }
+
+    auto ver_ok = [](const StoredTraceSummary& r, uint16_t min_v) noexcept {
+        return r.trace_version >= min_v;
+    };
+    auto has_f = [](const StoredTraceSummary& r, inspector::TraceFlags f) noexcept {
+        return (r.flags & static_cast<uint8_t>(f)) != 0;
+    };
+    auto is_obs = [](const StoredTraceSummary& r) noexcept {
+        return r.mode == static_cast<uint8_t>(inspector::Mode::ObserverOnly);
+    };
+
+    bool available = false;
+    bool truncated = window_truncated;
+    bool lower_bounded = false;
+    DaemonRat val;
+    std::string reason = window_truncated ? "trends window exceeded 50,000-trace scan limit" : "";
+
+    auto check_obs = [&]() -> bool {
+        for (const auto* r : used) {
+            if (is_obs(*r)) {
+                available = false;
+                reason = "window contains observer_only trace (instrumentation disabled)";
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (base == "duration") {
+        std::vector<uint64_t> v;
+        v.reserve(used.size());
+        for (const auto* r : used) v.push_back(r->duration_ns);
+        available = true;
+        val = exact_pct_u64(std::move(v), pct);
+    } else if (base == "peak_memory") {
+        std::vector<uint64_t> v;
+        v.reserve(used.size());
+        available = true;
+        for (const auto* r : used) {
+            if (r->peak_memory_bytes == 0) {
+                available = false;
+                reason = "peak memory unavailable in window (peak_memory_bytes is 0)";
+                break;
+            }
+            v.push_back(r->peak_memory_bytes);
+        }
+        if (available) val = exact_pct_u64(std::move(v), pct);
+    } else if (base == "calls") {
+        if (check_obs()) {
+            std::vector<uint64_t> v;
+            v.reserve(used.size());
+            for (const auto* r : used) {
+                const bool ev_inc =
+                    r->dropped_events > 0 || !r->balanced ||
+                    has_f(*r, inspector::TraceFlags::Truncated) ||
+                    has_f(*r, inspector::TraceFlags::Incomplete);
+                if (ev_inc) {
+                    truncated = true;
+                    reason = "event buffer was truncated in window";
+                }
+                v.push_back(r->total_calls);
+            }
+            available = true;
+            lower_bounded = !window_truncated;
+            val = exact_pct_u64(std::move(v), pct);
+        }
+    } else if (base == "queries" || base == "sql_time" || base == "n_plus_one" || base == "sql_errors") {
+        if (check_obs()) {
+            available = true;
+            for (const auto* r : used) {
+                if (!ver_ok(*r, inspector::kTraceFormatVersionV2)) {
+                    available = false;
+                    reason = "window contains v1 trace without SQL capture";
+                    break;
+                }
+                if (has_f(*r, inspector::TraceFlags::QueriesTruncated)) {
+                    truncated = true;
+                    reason = "SQL queries were truncated in window";
+                }
+            }
+            if (available) {
+                lower_bounded = !window_truncated;
+                if (base == "queries" || base == "sql_time") {
+                    std::vector<uint64_t> v;
+                    v.reserve(used.size());
+                    for (const auto* r : used) {
+                        v.push_back(base == "queries" ? r->query_count : r->query_time_ns);
+                    }
+                    val = exact_pct_u64(std::move(v), pct);
+                } else if (base == "n_plus_one") {
+                    uint64_t worst = 0;
+                    for (const auto* r : used) worst = std::max<uint64_t>(worst, r->n_plus_one_count);
+                    val = make_daemon_rat_u64(worst);
+                } else {
+                    uint64_t sum = 0;
+                    for (const auto* r : used) sum += r->query_errors;
+                    val = make_daemon_rat_u64(sum);
+                }
+            }
+        }
+    } else if (base == "http_requests" || base == "http_errors" || base == "http_repeated") {
+        if (check_obs()) {
+            available = true;
+            for (const auto* r : used) {
+                if (!ver_ok(*r, inspector::kTraceFormatVersionV3)) {
+                    available = false;
+                    reason = "window contains trace preceding HTTP capture (requires v3+)";
+                    break;
+                }
+                if (has_f(*r, inspector::TraceFlags::HttpTruncated)) {
+                    truncated = true;
+                    reason = "HTTP requests were truncated in window";
+                }
+            }
+            if (available) {
+                lower_bounded = !window_truncated;
+                if (base == "http_requests") {
+                    std::vector<uint64_t> v;
+                    v.reserve(used.size());
+                    for (const auto* r : used) v.push_back(r->http_count);
+                    val = exact_pct_u64(std::move(v), pct);
+                } else if (base == "http_repeated") {
+                    uint64_t worst = 0;
+                    for (const auto* r : used) worst = std::max<uint64_t>(worst, r->http_repeated_count);
+                    val = make_daemon_rat_u64(worst);
+                } else {
+                    uint64_t sum = 0;
+                    for (const auto* r : used) sum += r->http_errors;
+                    val = make_daemon_rat_u64(sum);
+                }
+            }
+        }
+    } else if (base == "redis_commands" || base == "redis_time" || base == "redis_errors") {
+        if (check_obs()) {
+            available = true;
+            for (const auto* r : used) {
+                if (!ver_ok(*r, inspector::kTraceFormatVersionV6)) {
+                    available = false;
+                    reason = "window contains trace preceding Redis capture (requires v6+)";
+                    break;
+                }
+                if (has_f(*r, inspector::TraceFlags::RedisTruncated)) {
+                    truncated = true;
+                    reason = "Redis commands were truncated in window";
+                }
+            }
+            if (available) {
+                lower_bounded = !window_truncated;
+                if (base == "redis_commands" || base == "redis_time") {
+                    std::vector<uint64_t> v;
+                    v.reserve(used.size());
+                    for (const auto* r : used) {
+                        v.push_back(base == "redis_commands" ? r->redis_count : r->redis_time_ns);
+                    }
+                    val = exact_pct_u64(std::move(v), pct);
+                } else {
+                    uint64_t sum = 0;
+                    for (const auto* r : used) sum += r->redis_errors;
+                    val = make_daemon_rat_u64(sum);
+                }
+            }
+        }
+    } else if (base == "errors" || base == "uncaught_errors") {
+        if (check_obs()) {
+            available = true;
+            for (const auto* r : used) {
+                if (!ver_ok(*r, inspector::kTraceFormatVersionV5)) {
+                    available = false;
+                    reason = "window contains trace preceding error capture (requires v5+)";
+                    break;
+                }
+                if (r->error_count > 0) {
+                    available = false;
+                    reason = "window exceeds 200-trace live decode cap; narrow window or use inspector-dump --config";
+                    break;
+                }
+                if (has_f(*r, inspector::TraceFlags::ErrorsTruncated)) {
+                    truncated = true;
+                    reason = "PHP errors were truncated in window";
+                }
+            }
+            if (available) {
+                lower_bounded = !window_truncated;
+                val = make_daemon_rat_u64(0);
+            }
+        }
+    } else if (base == "error_rate") {
+        if (check_obs()) {
+            available = true;
+            uint64_t err_reqs = 0;
+            for (const auto* r : used) {
+                if (r->error_count > 0) {
+                    available = false;
+                    reason = "window exceeds 200-trace live decode cap; narrow window or use inspector-dump --config";
+                    break;
+                }
+                if (has_f(*r, inspector::TraceFlags::QueriesTruncated) ||
+                    has_f(*r, inspector::TraceFlags::HttpTruncated) ||
+                    has_f(*r, inspector::TraceFlags::ErrorsTruncated) ||
+                    has_f(*r, inspector::TraceFlags::RedisTruncated)) {
+                    truncated = true;
+                    reason = "incomplete error/IO capture in window (truncated or pre-v6)";
+                }
+                if (r->query_errors > 0 || r->http_errors > 0 || r->redis_errors > 0) {
+                    ++err_reqs;
+                } else if (!ver_ok(*r, inspector::kTraceFormatVersionV6)) {
+                    truncated = true;
+                    reason = "incomplete error/IO capture in window (truncated or pre-v6)";
+                }
+            }
+            if (available) {
+                lower_bounded = !window_truncated;
+                val = exact_ratio_pct_u64(err_reqs, used.size());
+            }
+        }
+    } else {
+        available = false;
+        reason = "window exceeds 200-trace live decode cap; narrow window or use inspector-dump --config";
+    }
+
+    if (!available) {
+        out.status = inspector::AssertionStatus::Inconclusive;
+        out.has_actual = false;
+        out.actual_display = "N/A";
+        out.reason = reason.empty() ? "metric unavailable" : reason;
+        return out;
+    }
+
+    out.has_actual = true;
+    out.actual = val.val;
+    out.actual_display = inspector::format_assert_value(val.val, rule.unit, signed_disp);
+
+    int cmp = 0;
+    if (val.has_exact && rule.has_exact_threshold) {
+        cmp = inspector::cmp_exact_rational(val.num, val.den, rule.threshold_num, rule.threshold_den);
+    } else {
+        cmp = (val.val < rule.threshold) ? -1 : (val.val > rule.threshold ? 1 : 0);
+    }
+    const bool cmp_pass = inspector::eval_assert_op(cmp, rule.op);
+
+    if (truncated) {
+        const bool proven_fail =
+            lower_bounded &&
+            ((rule.op == inspector::AssertOp::Le && cmp > 0) ||
+             (rule.op == inspector::AssertOp::Lt && cmp >= 0) ||
+             (rule.op == inspector::AssertOp::Eq && cmp > 0));
+        if (proven_fail) {
+            out.status = inspector::AssertionStatus::Fail;
+            out.reason = reason + " (violation already confirmed)";
+            return out;
+        }
+        out.status = inspector::AssertionStatus::Inconclusive;
+        out.reason = reason;
+        return out;
+    }
+
+    out.status = cmp_pass ? inspector::AssertionStatus::Pass : inspector::AssertionStatus::Fail;
+    return out;
+}
+
 }  // namespace
 
 std::vector<StoredTraceSummary> Storage::list_traces(size_t limit,
@@ -1794,7 +2174,9 @@ int64_t Storage::count_functions(int64_t trace_id) const {
     return sqlite3_column_int64(stmt.get(), 0);
 }
 
-TrendsResult Storage::get_trends(const TrendsQuery& query) const {
+TrendsResult Storage::get_trends(const TrendsQuery& query,
+                                 const inspector::BudgetConfig* budgets,
+                                 std::string_view budgets_path) const {
     TrendsResult res;
     res.window_seconds = query.window_seconds > 0 ? query.window_seconds : 0;
     res.endpoint_filter = query.endpoint_filter;
@@ -1874,7 +2256,8 @@ TrendsResult Storage::get_trends(const TrendsQuery& query) const {
                           SQLITE_TRANSIENT);
         int step_rc = SQLITE_OK;
         while ((step_rc = sqlite3_step(s)) == SQLITE_ROW) {
-            rows.push_back(read_summary_row(s));
+            StoredTraceSummary row = read_summary_row(s);
+            rows.push_back(std::move(row));
         }
         if (step_rc != SQLITE_DONE) {
             res.ok = false;
@@ -2185,7 +2568,319 @@ TrendsResult Storage::get_trends(const TrendsQuery& query) const {
         }
     }
 
+    // Evaluate CK26.3 route budgets inside the exact same read snapshot.
+    auto evaluate_daemon_budgets = [&]() {
+        if (budgets == nullptr) {
+            return;
+        }
+        res.budgets_configured = true;
+        res.budget_report = inspector::BudgetReport{};
+        res.budget_report.is_compare = false;
+        res.budget_report.config_path = std::string(budgets_path);
+        res.budget_report.target_label = query.endpoint_filter.empty() ? "trends" : query.endpoint_filter;
+
+        std::vector<inspector::RouteBudget> eff_routes;
+        if (budgets->routes.empty()) {
+            inspector::RouteBudget wild;
+            wild.route_pattern = query.endpoint_filter.empty() ? "*" : query.endpoint_filter;
+            wild.uri_pattern = "*";
+            eff_routes.push_back(std::move(wild));
+        } else {
+            std::string ef_method, ef_uri, ef_err;
+            const bool has_ef = !query.endpoint_filter.empty() &&
+                                inspector::parse_route_pattern(query.endpoint_filter, ef_method, ef_uri, ef_err);
+            for (const auto& rb : budgets->routes) {
+                if (has_ef) {
+                    const bool direct_match =
+                        inspector::route_matches_trace(rb.method_filter, rb.uri_pattern, ef_method, ef_uri);
+                    bool any_row_match = false;
+                    if (!direct_match) {
+                        for (const auto& r : rows) {
+                            if (inspector::route_matches_trace(rb.method_filter, rb.uri_pattern, r.method, r.uri)) {
+                                any_row_match = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!direct_match && !any_row_match) {
+                        continue;
+                    }
+                }
+                eff_routes.push_back(rb);
+            }
+        }
+
+        // Budget warmup follows request start time (like inspector-dump). Keep
+        // the original rows in ingestion order for the rest of Trends.
+        std::vector<StoredTraceSummary*> by_start;
+        by_start.reserve(rows.size());
+        for (auto& r : rows) by_start.push_back(&r);
+        std::sort(by_start.begin(), by_start.end(), [](const auto* a, const auto* b) {
+            if (a->wall_start_ns != b->wall_start_ns) return a->wall_start_ns < b->wall_start_ns;
+            return a->id < b->id;
+        });
+
+        // SQLite substr(blob, ...) materializes the entire value. Use incremental
+        // I/O only for used rows and only when a metric needs a format check.
+        auto ensure_version = [&](StoredTraceSummary& r) {
+            if (r.trace_version != 0) return;
+            sqlite3_blob* blob = nullptr;
+            if (sqlite3_blob_open(db_, "main", "traces", "raw_trace", r.id, 0, &blob) != SQLITE_OK) return;
+            uint8_t bytes[2]{};
+            if (sqlite3_blob_read(blob, bytes, 2, 8) == SQLITE_OK) {
+                r.trace_version = static_cast<uint16_t>(bytes[0] | (bytes[1] << 8));
+            }
+            sqlite3_blob_close(blob);
+        };
+
+        constexpr size_t kMaxLiveDecodeTraces = 200;
+        std::unordered_map<int64_t, inspector::LoadedTrace> decoded_cache;
+        auto load_decoded_blob = [&](const StoredTraceSummary& row) -> const inspector::LoadedTrace* {
+            auto it = decoded_cache.find(row.id);
+            if (it != decoded_cache.end()) {
+                return &it->second;
+            }
+            StmtGuard bstmt;
+            if (sqlite3_prepare_v2(db_, "SELECT raw_trace FROM traces WHERE id = ?1;", -1,
+                                   bstmt.put(), nullptr) != SQLITE_OK) {
+                return nullptr;
+            }
+            sqlite3_bind_int64(bstmt.get(), 1, row.id);
+            if (sqlite3_step(bstmt.get()) != SQLITE_ROW) {
+                return nullptr;
+            }
+            const auto* blob = static_cast<const uint8_t*>(sqlite3_column_blob(bstmt.get(), 0));
+            const int sz = sqlite3_column_bytes(bstmt.get(), 0);
+            if (blob == nullptr || sz <= 0) {
+                return nullptr;
+            }
+            inspector::LoadedTrace lt;
+            lt.path = "#" + std::to_string(row.id);
+            if (!inspector::deserialize_trace(std::span<const uint8_t>(blob, static_cast<size_t>(sz)), lt.trace)) {
+                return nullptr;
+            }
+            lt.analysis = inspector::analyze_trace(lt.trace);
+            // Single-window metrics only read the diagnosis summary, scalar
+            // analysis, trace header, endpoint, error flags and SQL error count.
+            // Release heavy payloads before caching or copying into a route.
+            lt.diagnosis.summary = inspector::diagnose_trace(lt.trace, lt.analysis).summary;
+            inspector::TraceData small;
+            small.header = lt.trace.header;
+            small.method = std::move(lt.trace.method);
+            small.uri = std::move(lt.trace.uri);
+            for (const auto& e : lt.trace.errors) {
+                auto& item = small.errors.emplace_back();
+                item.flags = e.flags;
+                item.severity = e.severity;
+            }
+            lt.trace = std::move(small);
+            auto& an = lt.analysis;
+            decltype(an.nodes){}.swap(an.nodes);
+            decltype(an.root_nodes){}.swap(an.root_nodes);
+            decltype(an.hotspots){}.swap(an.hotspots);
+            decltype(an.http_analysis.groups){}.swap(an.http_analysis.groups);
+            decltype(an.redis_analysis.groups){}.swap(an.redis_analysis.groups);
+            decltype(an.error_analysis.groups){}.swap(an.error_analysis.groups);
+            auto& groups = an.query_analysis.groups;
+            uint64_t sql_errors = 0;
+            for (const auto& g : groups) sql_errors += g.error_count;
+            std::vector<inspector::QueryGroupSummary>{}.swap(groups);
+            if (sql_errors != 0) groups.emplace_back().error_count = sql_errors;
+            auto [ins, ok] = decoded_cache.emplace(row.id, std::move(lt));
+            (void)ok;
+            return &ins->second;
+        };
+
+        std::unordered_map<std::string, std::vector<size_t>> ep_to_route_indices;
+
+        for (const auto& rb : eff_routes) {
+            std::vector<inspector::AssertionRule> rules;
+            rules.reserve(budgets->default_assertions.size() + rb.assertions.size());
+            rules.insert(rules.end(), budgets->default_assertions.begin(), budgets->default_assertions.end());
+            rules.insert(rules.end(), rb.assertions.begin(), rb.assertions.end());
+
+            const uint32_t warmup = rb.has_warmup ? rb.warmup : budgets->default_warmup;
+            const uint32_t min_s = std::max<uint32_t>(
+                1, rb.has_min_samples ? rb.min_samples : budgets->default_min_samples);
+
+            std::vector<StoredTraceSummary*> matched;
+            std::set<std::string> matched_norm_eps;
+            for (auto* row : by_start) {
+                auto& r = *row;
+                if (rb.uri_pattern == "*" && rb.method_filter.empty()) {
+                    matched.push_back(&r);
+                    matched_norm_eps.insert(r.endpoint);
+                } else if (inspector::route_matches_trace(rb.method_filter, rb.uri_pattern, r.method, r.uri)) {
+                    matched.push_back(&r);
+                    matched_norm_eps.insert(r.endpoint);
+                }
+            }
+
+            inspector::RouteBudgetOutcome rbo;
+            rbo.route = rb.route_pattern;
+            rbo.warmup = warmup;
+            rbo.target_total = static_cast<uint32_t>(matched.size());
+            std::vector<const StoredTraceSummary*> used;
+            if (warmup < matched.size()) {
+                const bool needs_version = std::any_of(rules.begin(), rules.end(), [](const auto& rule) {
+                    const std::string_view k = rule.metric;
+                    return !k.starts_with("duration") && !k.starts_with("peak_memory") &&
+                           k != "calls" && !summary_rule_needs_blob(k, false);
+                });
+                if (needs_version) {
+                    for (size_t i = warmup; i < matched.size(); ++i) ensure_version(*matched[i]);
+                }
+                used.assign(matched.begin() + static_cast<std::ptrdiff_t>(warmup), matched.end());
+            }
+            rbo.target_used = static_cast<uint32_t>(used.size());
+            {
+                std::set<std::string> eps;
+                for (const auto* u : used) {
+                    const std::string ep = inspector::canonical_trace_endpoint(u->method, u->uri);
+                    if (!ep.empty()) eps.insert(ep);
+                }
+                size_t cnt = 0;
+                for (const auto& ep : eps) {
+                    if (cnt >= 3) {
+                        rbo.target_endpoint += " (+" + std::to_string(eps.size() - 3) + " more)";
+                        break;
+                    }
+                    if (cnt > 0) rbo.target_endpoint += ", ";
+                    rbo.target_endpoint += ep;
+                    ++cnt;
+                }
+            }
+
+            rbo.report.is_compare = false;
+            rbo.report.target_label = rb.route_pattern;
+            rbo.report.target_endpoint = rbo.target_endpoint;
+            rbo.report.target_samples = rbo.target_used;
+            rbo.report.warmup_trimmed = warmup;
+
+            auto push_outcome = [&](inspector::AssertionOutcome&& o) {
+                if (o.status == inspector::AssertionStatus::Pass) ++rbo.report.passed;
+                else if (o.status == inspector::AssertionStatus::Fail) ++rbo.report.failed;
+                else ++rbo.report.inconclusive;
+                rbo.report.results.push_back(std::move(o));
+            };
+
+            if (rules.empty()) {
+                inspector::AssertionOutcome o;
+                o.rule.metric = "budget";
+                o.rule.label = "Route budget";
+                o.rule.threshold_display = "single-window rule";
+                o.status = inspector::AssertionStatus::Inconclusive;
+                o.actual_display = "N/A";
+                o.reason = "route defines compare-only rules; use inspector-dump --compare";
+                push_outcome(std::move(o));
+            } else if (used.size() < min_s) {
+                const std::string reason =
+                    "matched " + std::to_string(rbo.target_total) + " traces, " +
+                    std::to_string(rbo.target_used) + " remaining after warmup=" +
+                    std::to_string(warmup) + " (min_samples=" + std::to_string(min_s) + ")";
+                for (const auto& rule : rules) {
+                    inspector::AssertionOutcome o;
+                    o.rule = rule;
+                    o.status = inspector::AssertionStatus::Inconclusive;
+                    o.actual_display = "N/A";
+                    o.reason = reason;
+                    push_outcome(std::move(o));
+                }
+            } else {
+                bool any_err_cnt = false;
+                for (const auto* r : used) {
+                    if (r->error_count > 0) {
+                        any_err_cnt = true;
+                        break;
+                    }
+                }
+                bool any_needs_blob = false;
+                for (const auto& rule : rules) {
+                    if (summary_rule_needs_blob(rule.metric, any_err_cnt)) {
+                        any_needs_blob = true;
+                        break;
+                    }
+                }
+
+                if (any_needs_blob && used.size() <= kMaxLiveDecodeTraces) {
+                    std::vector<inspector::LoadedTrace> batch_loaded;
+                    batch_loaded.reserve(used.size());
+                    bool decode_ok = true;
+                    for (const auto* r : used) {
+                        const inspector::LoadedTrace* dec = load_decoded_blob(*r);
+                        if (dec == nullptr) {
+                            decode_ok = false;
+                            break;
+                        }
+                        batch_loaded.push_back(*dec);
+                    }
+                    if (decode_ok) {
+                        inspector::BatchEvalOptions bopts;
+                        bopts.warmup = 0;
+                        bopts.min_samples = 1;
+                        inspector::AssertionReport exact_rep =
+                            inspector::evaluate_batch_single(batch_loaded, rules, bopts, rb.route_pattern);
+                        for (auto& o : exact_rep.results) {
+                            if (res.truncated) {
+                                o.status = inspector::AssertionStatus::Inconclusive;
+                                o.reason = "trends window exceeded 50,000-trace scan limit";
+                            }
+                            push_outcome(std::move(o));
+                        }
+                    } else {
+                        for (const auto& rule : rules) {
+                            push_outcome(eval_summary_rule(rule, used, res.truncated));
+                        }
+                    }
+                } else {
+                    for (const auto& rule : rules) {
+                        push_outcome(eval_summary_rule(rule, used, res.truncated));
+                    }
+                }
+            }
+
+            const size_t route_idx = res.budget_report.routes.size();
+            for (const auto& norm_ep : matched_norm_eps) {
+                ep_to_route_indices[norm_ep].push_back(route_idx);
+            }
+            res.budget_report.passed += rbo.report.passed;
+            res.budget_report.failed += rbo.report.failed;
+            res.budget_report.inconclusive += rbo.report.inconclusive;
+            res.budget_report.routes.push_back(std::move(rbo));
+        }
+
+        for (auto& er : res.endpoints) {
+            auto it = ep_to_route_indices.find(er.endpoint);
+            if (it == ep_to_route_indices.end() || it->second.empty()) {
+                continue;
+            }
+            er.budget.matched = true;
+            for (const size_t ridx : it->second) {
+                const auto& rbo = res.budget_report.routes[ridx];
+                if (er.budget.route.empty()) {
+                    er.budget.route = rbo.route;
+                } else {
+                    er.budget.route += ", " + rbo.route;
+                }
+                er.budget.passed += rbo.report.passed;
+                er.budget.failed += rbo.report.failed;
+                er.budget.inconclusive += rbo.report.inconclusive;
+                for (const auto& o : rbo.report.results) {
+                    er.budget.results.push_back(o);
+                }
+            }
+            if (er.budget.failed > 0) {
+                er.budget.status = inspector::AssertionStatus::Fail;
+            } else if (er.budget.inconclusive > 0) {
+                er.budget.status = inspector::AssertionStatus::Inconclusive;
+            } else {
+                er.budget.status = inspector::AssertionStatus::Pass;
+            }
+        }
+    };
+
     if (rows.empty()) {
+        evaluate_daemon_budgets();
         tx.commit();
         return res;
     }
@@ -2386,6 +3081,7 @@ TrendsResult Storage::get_trends(const TrendsQuery& query) const {
         }
     }
 
+    evaluate_daemon_budgets();
     tx.commit();
     return res;
 }

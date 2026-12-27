@@ -1920,6 +1920,87 @@ bool parse_clamped_positive_size(std::string_view s,
     return true;
 }
 
+void append_budget_outcome_json(std::string& out, const inspector::AssertionOutcome& r) {
+    out.append("{\"status\":");
+    append_json_string(out, inspector::assertion_status_str(r.status));
+    out.append(",\"metric\":");
+    append_json_string(out, r.rule.metric);
+    out.append(",\"label\":");
+    append_json_string(out, r.rule.label);
+    out.append(",\"operator\":");
+    append_json_string(out, inspector::assert_op_str(r.rule.op));
+    out.append(",\"threshold\":");
+    inspector::append_json_exact_number(out, r.rule.threshold);
+    out.append(",\"threshold_display\":");
+    append_json_string(out, r.rule.threshold_display);
+    out.append(",\"actual\":");
+    if (r.has_actual) {
+        inspector::append_json_exact_number(out, r.actual);
+    } else {
+        out.append("null");
+    }
+    out.append(",\"actual_display\":");
+    append_json_string(out, r.actual_display);
+    out.append(",\"reason\":");
+    append_json_string(out, r.reason);
+    out.push_back('}');
+}
+
+std::string build_budgets_json(const TrendsResult& r) {
+    if (!r.budgets_configured) {
+        return "{\"configured\":false}";
+    }
+    const auto& br = r.budget_report;
+    std::string out;
+    out.reserve(512 + br.routes.size() * 256);
+    out.append("{\"configured\":true,\"config_path\":");
+    append_json_string(out, br.config_path);
+    out.append(",\"window_seconds\":");
+    out.append(std::to_string(r.window_seconds));
+    out.append(",\"status\":");
+    append_json_string(out, br.routes.empty() ? "inconclusive"
+                                               : inspector::assertion_status_str(br.overall_status()));
+    out.append(",\"summary\":{\"passed\":");
+    out.append(std::to_string(br.passed));
+    out.append(",\"failed\":");
+    out.append(std::to_string(br.failed));
+    out.append(",\"inconclusive\":");
+    out.append(std::to_string(br.inconclusive));
+    out.append(",\"total\":");
+    out.append(std::to_string(br.passed + br.failed + br.inconclusive));
+    out.append("},\"routes\":[");
+    for (size_t i = 0; i < br.routes.size(); ++i) {
+        const auto& rbo = br.routes[i];
+        if (i > 0) out.push_back(',');
+        out.append("{\"route\":");
+        append_json_string(out, rbo.route);
+        out.append(",\"status\":");
+        append_json_string(out, inspector::assertion_status_str(rbo.report.overall_status()));
+        out.append(",\"target_samples\":");
+        out.append(std::to_string(rbo.target_used));
+        out.append(",\"target_total\":");
+        out.append(std::to_string(rbo.target_total));
+        out.append(",\"warmup\":");
+        out.append(std::to_string(rbo.warmup));
+        out.append(",\"target_endpoint\":");
+        append_json_string(out, rbo.target_endpoint);
+        out.append(",\"passed\":");
+        out.append(std::to_string(rbo.report.passed));
+        out.append(",\"failed\":");
+        out.append(std::to_string(rbo.report.failed));
+        out.append(",\"inconclusive\":");
+        out.append(std::to_string(rbo.report.inconclusive));
+        out.append(",\"results\":[");
+        for (size_t j = 0; j < rbo.report.results.size(); ++j) {
+            if (j > 0) out.push_back(',');
+            append_budget_outcome_json(out, rbo.report.results[j]);
+        }
+        out.append("]}");
+    }
+    out.append("]}");
+    return out;
+}
+
 std::string build_trends_json(const TrendsResult& r) {
     std::string out;
     out.reserve(2048 + r.buckets.size() * 140 + r.endpoints.size() * 240 +
@@ -2085,6 +2166,27 @@ std::string build_trends_json(const TrendsResult& r) {
         out.append(std::to_string(e.slowest_trace_id));
         out.append(",\"last_seen_at\":");
         out.append(std::to_string(e.last_seen_at));
+        out.append(",\"budget\":");
+        if (e.budget.matched) {
+            out.append("{\"route\":");
+            append_json_string(out, e.budget.route);
+            out.append(",\"status\":");
+            append_json_string(out, inspector::assertion_status_str(e.budget.status));
+            out.append(",\"passed\":");
+            out.append(std::to_string(e.budget.passed));
+            out.append(",\"failed\":");
+            out.append(std::to_string(e.budget.failed));
+            out.append(",\"inconclusive\":");
+            out.append(std::to_string(e.budget.inconclusive));
+            out.append(",\"results\":[");
+            for (size_t bi = 0; bi < e.budget.results.size(); ++bi) {
+                if (bi > 0) out.push_back(',');
+                append_budget_outcome_json(out, e.budget.results[bi]);
+            }
+            out.append("]}");
+        } else {
+            out.append("null");
+        }
         out.push_back('}');
     }
 
@@ -2213,7 +2315,9 @@ std::string build_trends_json(const TrendsResult& r) {
         out.append(summary_to_json(r.recent_traces[i]));
     }
 
-    out.append("]}");
+    out.append("],\"budgets\":");
+    out.append(build_budgets_json(r));
+    out.push_back('}');
     return out;
 }
 
@@ -2316,6 +2420,14 @@ void HttpServer::wakeup() noexcept {
 void HttpServer::set_retention_policy(const RetentionPolicy& policy) {
     std::lock_guard<std::mutex> lock(policy_mu_);
     retention_policy_ = policy;
+}
+
+void HttpServer::set_budget_config(const std::string& path,
+                                   const inspector::BudgetConfig& config) {
+    std::lock_guard<std::mutex> lock(policy_mu_);
+    has_budget_config_ = true;
+    budget_config_path_ = path;
+    budget_config_ = config;
 }
 
 void HttpServer::notify_trace(const StoredTraceSummary& summary) {
@@ -2485,8 +2597,17 @@ void HttpServer::handle_http_client(int fd) {
 
     if (method == "GET" && path == "/api/health") {
         const int64_t count = storage_.count_traces();
-        char body[128];
-        std::snprintf(body, sizeof(body), "{\"status\":\"ok\",\"traces\":%" PRId64 "}", count);
+        bool has_budgets = false;
+        {
+            std::lock_guard<std::mutex> lock(policy_mu_);
+            has_budgets = has_budget_config_;
+        }
+        char body[160];
+        std::snprintf(body,
+                      sizeof(body),
+                      "{\"status\":\"ok\",\"traces\":%" PRId64 ",\"budgets_configured\":%s}",
+                      count,
+                      has_budgets ? "true" : "false");
         send_http_response(fd, 200, "OK", "application/json", body);
         ::close(fd);
         return;
@@ -2692,7 +2813,20 @@ void HttpServer::handle_http_client(int fd) {
         }
         tq.endpoint_filter = get_query_param(query, "endpoint");
 
-        const TrendsResult result = storage_.get_trends(tq);
+        bool has_budgets = false;
+        std::string b_path;
+        inspector::BudgetConfig b_cfg;
+        {
+            std::lock_guard<std::mutex> lock(policy_mu_);
+            has_budgets = has_budget_config_;
+            if (has_budgets) {
+                b_path = budget_config_path_;
+                b_cfg = budget_config_;
+            }
+        }
+
+        const TrendsResult result = storage_.get_trends(
+            tq, has_budgets ? &b_cfg : nullptr, b_path);
         if (!result.ok) {
             send_http_response(fd,
                                500,
@@ -2703,6 +2837,55 @@ void HttpServer::handle_http_client(int fd) {
             return;
         }
         const std::string body = build_trends_json(result);
+        send_http_response(fd, 200, "OK", "application/json", body);
+        ::close(fd);
+        return;
+    }
+
+    if (method == "GET" && path == "/api/budgets") {
+        TrendsQuery tq;
+        const std::string window_s = get_query_param(query, "window");
+        if (!parse_trends_window(window_s, tq.window_seconds)) {
+            send_http_response(
+                fd,
+                400,
+                "Bad Request",
+                "application/json",
+                "{\"error\":\"invalid window (expected 15m, 1h, 6h, 24h, 7d, 30d, all, or seconds)\"}");
+            ::close(fd);
+            return;
+        }
+        tq.endpoint_filter = get_query_param(query, "endpoint");
+        tq.limit = 200;
+        tq.bucket_count = 4;
+
+        bool has_budgets = false;
+        std::string b_path;
+        inspector::BudgetConfig b_cfg;
+        {
+            std::lock_guard<std::mutex> lock(policy_mu_);
+            has_budgets = has_budget_config_;
+            if (has_budgets) {
+                b_path = budget_config_path_;
+                b_cfg = budget_config_;
+            }
+        }
+        if (!has_budgets) {
+            send_http_response(fd, 200, "OK", "application/json", "{\"configured\":false}");
+            ::close(fd);
+            return;
+        }
+        const TrendsResult result = storage_.get_trends(tq, &b_cfg, b_path);
+        if (!result.ok) {
+            send_http_response(fd,
+                               500,
+                               "Internal Server Error",
+                               "application/json",
+                               "{\"error\":\"failed to evaluate budgets\"}");
+            ::close(fd);
+            return;
+        }
+        const std::string body = build_budgets_json(result);
         send_http_response(fd, 200, "OK", "application/json", body);
         ::close(fd);
         return;

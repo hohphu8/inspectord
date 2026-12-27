@@ -118,7 +118,8 @@ DevTools Web UI (ui/, zero dependencies) + inspector-dump CLI + inspector-doctor
 - **W3C `traceparent` Distributed Tracing**: parses/inherits incoming `traceparent`, exposes `inspector_traceparent()` and `inspector_trace_context()`, supports opt-in automatic cURL header propagation (`inspector.propagate_traceparent=1` with host allowlist and zero app error/header interference), and renders cross-service Gantt waterfalls (`G`).
 - **Opt-in memory delta profiling**: enable `inspector.memory_enabled=1` to record aligned `int64_t` Zend memory snapshots for Fiber-aware net/self memory hotspots and Memory Growth / Memory Released Flame Graphs.
 - **Automated bottleneck analysis and Compare Insights**: deterministic 24-rule C++20 diagnosis engine across PHP, Database, Network, Redis, Memory, Errors, and truncation, plus line-shift-resilient before/after request comparison (`fixed`, `new`, `regressed`, `improved`, `incomplete`).
-- **Request History & Performance Trends**: SQLite endpoint normalization and aggregated `p50`/`p95`/`p99` latency, error rate, chronological regression trend, time-series chart, and top SQL/HTTP/Redis offenders across `15m` to `All` windows with zero PHP overhead.
+- **Performance Assertions & CI Regression Gate (`.inspector.yml`)**: assert single-trace, before/after compare, and multi-trace batch (`p50`/`p95`/`p99`/`max`) performance budgets in `inspector-dump` with `text`/`json`/`markdown` PR reports and strict exit codes (`0`/`1`/`2`/`3`), monitor live route budgets in `inspectord --budgets` + Trends UI, or drop `examples/ci/perf-gate.yml` into GitHub Actions.
+- **Request History & Performance Trends**: SQLite endpoint normalization and aggregated `p50`/`p95`/`p99` latency, error rate, chronological regression trend, time-series chart, live route budget badges, and top SQL/HTTP/Redis offenders across `15m` to `All` windows with zero PHP overhead.
 - **Trigger-based Profiling**: head-based on-demand triggers (HTTP header, query param, cookie with constant-time `trigger_token`), URI glob `include_uris`/`exclude_uris`, fork-safe probabilistic `sample_rate`, programmatic `inspector_trigger()`, propagated `traceparent` sampling, and tail-based `trigger_slow_ms` / `trigger_memory_mb` / `trigger_on_error` / `trigger_on_n_plus_one` capture.
 - **Fail-open multi-worker PHP-FPM support**: fork-safe PID tracking, bounded non-blocking Unix domain socket writes so a stopped or stalled daemon never hangs PHP workers, and decoupled batched SQLite ingest with automatic retention cleanup.
 
@@ -226,6 +227,16 @@ Inspect offline `.itrace` files (v1-v8 compatible) or verify your environment:
 # Before/after request diff (functions, SQL, HTTP, Redis, errors, and Compare Insights)
 ./build/cli/inspector-dump before.itrace --compare after.itrace
 
+# CI performance assertions (single trace, compare diff, or multi-trace batch + .inspector.yml)
+./build/cli/inspector-dump before.itrace --compare after.itrace \
+  --assert 'duration.regression_pct <= 10' \
+  --assert 'new_n_plus_one == 0' \
+  --assert 'new_sql_errors == 0' \
+  --format markdown
+
+./build/cli/inspector-dump ./traces-base/ --compare ./traces-pr/ \
+  --config .inspector.yml --warmup 1 --format markdown
+
 # Export Chrome Trace / Perfetto JSON (PHP + SQL + HTTP + Redis + Errors tracks)
 ./build/cli/inspector-dump request.itrace --chrome-trace trace.json
 ```
@@ -234,7 +245,8 @@ Inspect offline `.itrace` files (v1-v8 compatible) or verify your environment:
 
 | Endpoint | Description |
 |---|---|
-| `GET /api/health` | Daemon health check and stored trace count |
+| `GET /api/health` | Daemon health check, stored trace count, and `budgets_configured` flag |
+| `GET /api/budgets` | Loaded `.inspector.yml` route budgets configuration (when `--budgets` is enabled) |
 | `GET /api/storage` | Storage usage, retention policy, and auto-cleanup stats |
 | `POST /api/storage/cleanup` | Run retention cleanup, incremental vacuum, and WAL checkpoint |
 | `GET /api/traces?limit=50&uri=...&pinned=1&triggered=1&errors=1&redis=1&trace_id=...` | List recent trace summaries (optional URI, pinned, triggered, error, Redis, and W3C trace ID filters) |
@@ -245,7 +257,7 @@ Inspect offline `.itrace` files (v1-v8 compatible) or verify your environment:
 | `GET /api/traces/{id}/diagnosis` | On-demand 24-rule bottleneck diagnosis JSON |
 | `GET /api/traces/{id}/chrome-trace` | Perfetto / Chrome Trace JSON export |
 | `GET /api/compare?base=A&target=B` | Structured diff of functions, SQL, HTTP, Redis, errors, and Insights |
-| `GET /api/trends?window=1h&endpoint=...&sort=p95` | Aggregated `p50`/`p95`/`p99` latency, time-series buckets, endpoint rollups, and top SQL/HTTP/Redis offenders |
+| `GET /api/trends?window=1h&endpoint=...&sort=p95` | Aggregated `p50`/`p95`/`p99` latency, time-series buckets, endpoint rollups, live route budget status, and top SQL/HTTP/Redis offenders |
 | `GET /api/events` | Server-Sent Events stream for live trace and storage updates |
 | `DELETE /api/traces[?include_pinned=1]` | Clear unpinned traces by default (pass `?include_pinned=1` to delete pinned traces too) |
 
@@ -312,11 +324,12 @@ make clean             # Remove build artifacts
 - `cli/`: C++20 `inspector-dump` CLI tool.
 - `bin/`: Standalone `inspector-doctor` diagnostic CLI.
 - `scripts/`: ABI-verified release & source installer (`scripts/install.sh`).
-- `examples/demo/`: 3-service distributed PHP showcase (`gateway -> billing -> catalog`) with local and Docker Compose runners.
+- `examples/demo/`: 3-service distributed PHP showcase (`gateway -> billing -> catalog`) with local (`--budgets examples/demo/.inspector.yml`) and Docker Compose runners.
+- `examples/ci/`: Copy-paste GitHub Actions PR performance gate workflow (`examples/ci/perf-gate.yml`).
 - `docker/`: PHP 8.2-8.5 extension container definition (`docker/Dockerfile.php`).
 - `ui/`: Zero-dependency HTML/CSS/JS DevTools frontend.
 - `benchmarks/`: Core microbenchmarks, PHP/FPM overhead suites, and Laravel/MySQLi verification harnesses.
-- `docs/`: Detailed design notes, screenshots (`docs/assets/`), and checkpoint logs (`docs/ck01.md` through `docs/ck25.md`).
+- `docs/`: Detailed design notes, screenshots (`docs/assets/`), and checkpoint logs (`docs/ck01.md` through `docs/ck26.md`).
 
 ## Documentation, contributing, and security
 

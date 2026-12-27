@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
+### Added
+
+- **CK26 (Performance Assertions, Route Budgets, and CI Regression Gate)**:
+  - **Typed C++20 assertion engine (`core/include/inspector/assert_engine.hpp`, `core/src/assert_engine.cpp`)**: 50+ typed single-trace and before/after compare metrics across duration, SQL, HTTP, Redis, memory, PHP errors/fatals, and diagnosis Insights, with exact rational (`U128`) comparisons, human-readable units (`ms`, `s`, `KiB`, `MiB`, `GiB`, `%`), optional `min_delta` noise guards, proven lower-bound `FAIL` handling under target truncation, conservative `INCONCLUSIVE` guards for `observer_only`, `USE_ZEND_ALLOC=0`, legacy traces, and endpoint/method mismatches (`--allow-endpoint-mismatch`), shortest round-trip JSON numbers, and strict CI exit codes (`0` PASS, `1` FAIL, `2` INCONCLUSIVE unless `--allow-inconclusive`, `3` usage/config/parse error).
+  - **Multi-trace batch evaluation & `.inspector.yml` route budgets (`core/include/inspector/batch_engine.hpp`, `core/src/batch_engine.cpp`, `core/include/inspector/budget_config.hpp`, `core/src/budget_config.cpp`)**: directory and multi-file trace batch loading with exact rational linear percentiles (`p50`/`p95`/`p99`/`max`), `--warmup`, `--route` filtering, shared `insight_signature()` single/batch insight parity with domain coverage checks, and a zero-dependency strict `.inspector.yml` parser supporting 25 budget shorthands, route overrides, and duplicate-key rejection.
+  - **CLI & PR report output (`cli/inspector_dump.cpp`)**: added `--assert`, `--config` / `--budgets`, `--warmup`, `--route`, `--format text|json|markdown`, `--allow-inconclusive`, and `--allow-endpoint-mismatch` to `inspector-dump`, emitting CI-ready Markdown tables with endpoint labels and structured JSON reports.
+  - **Daemon live budget evaluation & Trends UI (`daemon/`, `ui/`)**: added `inspectord --budgets <file.yml>`, `GET /api/budgets`, `budgets_configured` in `GET /api/health`, and snapshot-consistent route budget status inside `GET /api/trends` using `wall_start_ns` warmup ordering, 2-byte `sqlite3_blob_read` version checks, and bounded stripped-payload BLOB decoding; rendered a `Route Budgets` summary card and inline endpoint `PASS`/`FAIL`/`WARN` pills in the Web UI Trends dashboard.
+  - **Demo budgets, copy-paste CI gate, and tests**: added `examples/demo/.inspector.yml` (auto-loaded by `examples/demo/run-local.sh`), reusable GitHub Actions PR gate workflow (`examples/ci/perf-gate.yml`), live CI smoke gate in `.github/workflows/ci.yml`, C++ core/daemon unit tests, PHPT tests `033`-`035`, and full documentation in `docs/ck26.md`.
+
 ## [0.3.1] - 2026-12-26
 
 ### Fixed
@@ -119,7 +130,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - PHP 8.4 NTS extension (`inspector.so`) with `always_on`, `deep`, and `observer_only` modes.
   - `.itrace` codec, atomic file sink, `TraceAnalyzer` (`wall`, `active`, `suspended`, `observed_self`, `unobserved`), `inspector-dump` CLI, and overhead benchmarks.
 
-[Unreleased]: https://github.com/hohphu8/inspectord/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/hohphu8/inspectord/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/hohphu8/inspectord/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/hohphu8/inspectord/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/hohphu8/inspectord/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/hohphu8/inspectord/compare/v0.1.0...v0.2.0

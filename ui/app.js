@@ -43,11 +43,13 @@
     baseTotalRows: 2,
     maxSelfNs: 1,
 
-    // Aggregated Left-Heavy Flame geometry (cached per metric: time, mem_growth, mem_released)
+    // Aggregated Left-Heavy Flame geometry (cached per metric: time, mem_growth, mem_released, alloc_bytes, alloc_count)
     aggLayouts: {
       time: { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
       mem_growth: { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
       mem_released: { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
+      alloc_bytes: { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
+      alloc_count: { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
     },
     symbolMemBreakdown: new Map(),
 
@@ -102,7 +104,7 @@
 
     // Timeline / Flame viewport & animation
     viewMode: initialPrefs.viewMode === "flame" ? "flame" : "timeline",
-    flameMetric: ["time", "mem_growth", "mem_released"].includes(initialPrefs.flameMetric)
+    flameMetric: ["time", "mem_growth", "mem_released", "alloc_bytes", "alloc_count"].includes(initialPrefs.flameMetric)
       ? initialPrefs.flameMetric
       : "time",
     colorMode: ["namespace", "heat", "category"].includes(initialPrefs.colorMode)
@@ -264,6 +266,8 @@
     btnMetricTime: document.getElementById("btn-metric-time"),
     btnMetricGrowth: document.getElementById("btn-metric-growth"),
     btnMetricReleased: document.getElementById("btn-metric-released"),
+    btnMetricAllocBytes: document.getElementById("btn-metric-alloc-bytes"),
+    btnMetricAllocCount: document.getElementById("btn-metric-alloc-count"),
     flameSearch: document.getElementById("flame-search"),
     flameSearchInfo: document.getElementById("flame-search-info"),
     btnMatchPrev: document.getElementById("btn-match-prev"),
@@ -362,6 +366,35 @@
     return `-${fmtBytes(bytes)}`;
   }
 
+  function fmtCount(n) {
+    if (n === null || n === undefined || !Number.isFinite(n)) return "N/A";
+    return Math.round(n).toLocaleString("en-US");
+  }
+
+  function fmtAllocCount(n) {
+    if (n === null || n === undefined || !Number.isFinite(n)) return "N/A";
+    const v = Math.max(0, Math.round(n));
+    if (v === 1) return "1 alloc";
+    if (v < 1_000) return `${v} allocs`;
+    if (v < 1_000_000) return `${(v / 1e3).toFixed(1)}K allocs`;
+    return `${(v / 1e6).toFixed(2)}M allocs`;
+  }
+
+  function fmtSignedCount(n) {
+    if (n === null || n === undefined || !Number.isFinite(n)) return "N/A";
+    const v = Math.round(n);
+    if (v === 0) return "±0";
+    return `${v > 0 ? "+" : "-"}${Math.abs(v).toLocaleString("en-US")}`;
+  }
+
+  function fmtFlameWeight(metric, val) {
+    if (metric === "alloc_count") return fmtAllocCount(val);
+    if (metric === "alloc_bytes") return fmtBytes(val);
+    if (metric === "mem_growth") return fmtGrowthBytes(val);
+    if (metric === "mem_released") return fmtReleasedBytes(val);
+    return fmtDur(val);
+  }
+
   function memSignClass(bytes) {
     if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes === 0) {
       return "delta-neutral";
@@ -372,17 +405,33 @@
   const OBSERVER_MEM_NOTE_HTML =
     '<div class="inspector-mem-note">Memory delta is measured via <code>zend_memory_usage(0)</code> at Zend Observer <code>FuncEnd</code> (before local variable cleanup), not allocator-level total allocated bytes.</div>';
 
+  const ALLOC_MEM_NOTE_HTML =
+    '<div class="inspector-mem-note">Alloc Bytes &amp; Alloc Count are cumulative ZendMM allocator totals (<code>emalloc</code>/<code>erealloc</code>, including transient churn freed before return). Net/Self Mem deltas reflect retained observer memory at <code>FuncEnd</code>.</div>';
+
   function detailHasMemory() {
     return Boolean(state.detail && state.detail.analysis && state.detail.analysis.has_memory);
+  }
+
+  function detailHasAlloc() {
+    return Boolean(state.detail && state.detail.analysis && state.detail.analysis.has_alloc);
   }
 
   function isMemoryFlameMetric(metric) {
     return metric === "mem_growth" || metric === "mem_released";
   }
 
+  function isAllocFlameMetric(metric) {
+    return metric === "alloc_bytes" || metric === "alloc_count";
+  }
+
+  function isNonTimeFlameMetric(metric) {
+    return isMemoryFlameMetric(metric) || isAllocFlameMetric(metric);
+  }
+
   function effectiveFlameMetric() {
     if (state.viewMode !== "flame") return "time";
-    if (!detailHasMemory()) return "time";
+    if (isMemoryFlameMetric(state.flameMetric) && !detailHasMemory()) return "time";
+    if (isAllocFlameMetric(state.flameMetric) && !detailHasAlloc()) return "time";
     return state.flameMetric;
   }
 
@@ -395,6 +444,8 @@
       time: { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
       mem_growth: { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
       mem_released: { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
+      alloc_bytes: { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
+      alloc_count: { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
     };
   }
 
@@ -543,14 +594,23 @@
     els.flameColorMode.value = state.colorMode;
 
     const hasMem = detailHasMemory();
+    const hasAlloc = detailHasAlloc();
     const effMetric = effectiveFlameMetric();
-    const inMemFlame = state.viewMode === "flame" && isMemoryFlameMetric(effMetric);
+    const inNonTimeFlame = state.viewMode === "flame" && isNonTimeFlameMetric(effMetric);
 
     els.btnMetricTime.classList.toggle("active", effMetric === "time");
     els.btnMetricGrowth.classList.toggle("active", state.viewMode === "flame" && effMetric === "mem_growth");
     els.btnMetricGrowth.classList.toggle("seg-mem-growth", state.viewMode === "flame" && effMetric === "mem_growth");
     els.btnMetricReleased.classList.toggle("active", state.viewMode === "flame" && effMetric === "mem_released");
     els.btnMetricReleased.classList.toggle("seg-mem-released", state.viewMode === "flame" && effMetric === "mem_released");
+    if (els.btnMetricAllocBytes) {
+      els.btnMetricAllocBytes.classList.toggle("active", state.viewMode === "flame" && effMetric === "alloc_bytes");
+      els.btnMetricAllocBytes.classList.toggle("seg-alloc-bytes", state.viewMode === "flame" && effMetric === "alloc_bytes");
+    }
+    if (els.btnMetricAllocCount) {
+      els.btnMetricAllocCount.classList.toggle("active", state.viewMode === "flame" && effMetric === "alloc_count");
+      els.btnMetricAllocCount.classList.toggle("seg-alloc-count", state.viewMode === "flame" && effMetric === "alloc_count");
+    }
 
     const disableMemBtns = Boolean(state.detail && !hasMem);
     els.btnMetricGrowth.disabled = disableMemBtns;
@@ -562,9 +622,23 @@
       ? "Memory capture disabled for this trace (enable inspector.memory_enabled=1)"
       : "Bottom-up negative self memory released (cool cyan/emerald)";
 
-    els.flameColorMode.disabled = inMemFlame;
-    els.flameColorMode.title = inMemFlame
-      ? "Memory Flame Graph uses dedicated growth/released heat colors"
+    const disableAllocBtns = Boolean(state.detail && !hasAlloc);
+    if (els.btnMetricAllocBytes) {
+      els.btnMetricAllocBytes.disabled = disableAllocBtns;
+      els.btnMetricAllocBytes.title = disableAllocBtns
+        ? "Allocator tracking disabled for this trace (enable inspector.alloc_tracking=1)"
+        : "Bottom-up ZendMM allocated bytes including transient churn (violet/magenta)";
+    }
+    if (els.btnMetricAllocCount) {
+      els.btnMetricAllocCount.disabled = disableAllocBtns;
+      els.btnMetricAllocCount.title = disableAllocBtns
+        ? "Allocator tracking disabled for this trace (enable inspector.alloc_tracking=1)"
+        : "Bottom-up ZendMM allocation operation count (indigo/blue)";
+    }
+
+    els.flameColorMode.disabled = inNonTimeFlame;
+    els.flameColorMode.title = inNonTimeFlame
+      ? "Memory and Allocation Flame Graphs use dedicated metric heat colors"
       : "Color spans by namespace, self-time heat, or category";
   }
 
@@ -593,14 +667,18 @@
   }
 
   function setFlameMetric(metric) {
-    if (!["time", "mem_growth", "mem_released"].includes(metric)) return;
+    if (!["time", "mem_growth", "mem_released", "alloc_bytes", "alloc_count"].includes(metric)) return;
     if (isMemoryFlameMetric(metric) && state.detail && !detailHasMemory()) {
       showToast("Memory capture disabled for this trace (N/A)");
       return;
     }
+    if (isAllocFlameMetric(metric) && state.detail && !detailHasAlloc()) {
+      showToast("Allocator tracking disabled for this trace (enable inspector.alloc_tracking=1)");
+      return;
+    }
     state.flameMetric = metric;
     savePrefs({ flameMetric: metric });
-    if (isMemoryFlameMetric(metric) && state.viewMode !== "flame") {
+    if (isNonTimeFlameMetric(metric) && state.viewMode !== "flame") {
       state.viewMode = "flame";
       savePrefs({ viewMode: "flame" });
     }
@@ -671,6 +749,22 @@
       const hue = Math.round(196 - ratio * 44);
       const sat = Math.round(54 + ratio * 22);
       const light = Math.round(31 + ratio * 12);
+      return `hsl(${hue}, ${sat}%, ${light}%)`;
+    }
+    if (metric === "alloc_bytes") {
+      if (agg.selfWeight <= 0) return "#3b234a";
+      const ratio = clamp(Math.sqrt(agg.selfWeight / Math.max(1, maxSelf)), 0, 1);
+      const hue = Math.round(282 + ratio * 44);
+      const sat = Math.round(56 + ratio * 26);
+      const light = Math.round(33 + ratio * 14);
+      return `hsl(${hue}, ${sat}%, ${light}%)`;
+    }
+    if (metric === "alloc_count") {
+      if (agg.selfWeight <= 0) return "#22294a";
+      const ratio = clamp(Math.sqrt(agg.selfWeight / Math.max(1, maxSelf)), 0, 1);
+      const hue = Math.round(234 - ratio * 34);
+      const sat = Math.round(58 + ratio * 26);
+      const light = Math.round(34 + ratio * 15);
       return `hsl(${hue}, ${sat}%, ${light}%)`;
     }
     return colorForMetrics(agg.totalSelfNs, maxSelf, agg.flags, agg.unclosed, sym);
@@ -755,6 +849,19 @@
         ? detail.analysis.total_net_memory_bytes
         : null,
       mem_loaded: true,
+      has_alloc: Boolean(detail.analysis.has_alloc),
+      has_total_alloc: Boolean(detail.analysis.has_total_alloc),
+      total_alloc_bytes: detail.analysis.has_total_alloc
+        ? detail.analysis.total_alloc_bytes
+        : null,
+      total_alloc_count: detail.analysis.has_total_alloc
+        ? detail.analysis.total_alloc_count
+        : null,
+      total_freed_bytes:
+        detail.analysis.has_total_alloc && detail.analysis.has_total_net_memory
+          ? detail.analysis.total_freed_bytes
+          : null,
+      alloc_loaded: true,
       total_calls: detail.analysis.total_calls,
       total_queries: detail.analysis.total_queries || 0,
       total_query_ns: detail.analysis.total_query_ns || 0,
@@ -790,6 +897,12 @@
       has_total_net_memory: false,
       total_net_memory_bytes: null,
       mem_loaded: !s.has_memory,
+      has_alloc: Boolean(s.has_alloc),
+      has_total_alloc: false,
+      total_alloc_bytes: null,
+      total_alloc_count: null,
+      total_freed_bytes: null,
+      alloc_loaded: !s.has_alloc,
       total_calls: s.total_calls,
       total_queries: s.query_count || 0,
       total_query_ns: s.query_time_ns || 0,
@@ -827,6 +940,7 @@
       state.baseline.id !== baseId ||
       (state.baseline.summary_loaded !== false &&
         state.baseline.mem_loaded &&
+        state.baseline.alloc_loaded &&
         state.baseline.err_loaded &&
         state.baseline.redis_loaded)
     ) {
@@ -1470,10 +1584,30 @@
   function layoutAggMetric(virtualRoot, metric) {
     const isGrowth = metric === "mem_growth";
     const isReleased = metric === "mem_released";
+    const isAllocBytes = metric === "alloc_bytes";
+    const isAllocCount = metric === "alloc_count";
+    const isNonTime = isGrowth || isReleased || isAllocBytes || isAllocCount;
     const getWeight = (a) =>
-      isGrowth ? a.subtreeGrowth : isReleased ? a.subtreeReleased : Math.max(1, a.totalWallNs);
-    const getSelf = (a) => (isGrowth ? a.selfGrowth : isReleased ? a.selfReleased : a.totalSelfNs);
-    const include = (a) => (!isGrowth && !isReleased) || getWeight(a) > 0;
+      isGrowth
+        ? a.subtreeGrowth
+        : isReleased
+          ? a.subtreeReleased
+          : isAllocBytes
+            ? a.subtreeAllocBytes
+            : isAllocCount
+              ? a.subtreeAllocCount
+              : Math.max(1, a.totalWallNs);
+    const getSelf = (a) =>
+      isGrowth
+        ? a.selfGrowth
+        : isReleased
+          ? a.selfReleased
+          : isAllocBytes
+            ? a.selfAllocBytes
+            : isAllocCount
+              ? a.selfAllocCount
+              : a.totalSelfNs;
+    const include = (a) => !isNonTime || getWeight(a) > 0;
 
     const nodes = [];
     const byId = new Map();
@@ -1542,6 +1676,8 @@
 
   function buildAggregatedFlame(detail) {
     const hasMemory = Boolean(detail.analysis && detail.analysis.has_memory);
+    const hasAlloc = Boolean(detail.analysis && detail.analysis.has_alloc);
+    const hasFreed = hasAlloc && hasMemory;
     const virtualRoot = {
       id: -1,
       childrenMap: new Map(),
@@ -1576,12 +1712,20 @@
           flags: 0,
           unclosed: false,
           hasMemory,
+          hasAlloc,
+          hasFreed,
           netMemSigned: 0,
           selfMemSigned: 0,
           selfGrowth: 0,
           selfReleased: 0,
           subtreeGrowth: 0,
           subtreeReleased: 0,
+          selfAllocBytes: 0,
+          selfAllocCount: 0,
+          selfFreedBytes: 0,
+          subtreeAllocBytes: 0,
+          subtreeAllocCount: 0,
+          subtreeFreedBytes: 0,
           childrenMap: new Map(),
           children: [],
         };
@@ -1609,6 +1753,14 @@
         }
       }
 
+      if (hasAlloc) {
+        agg.selfAllocBytes += Math.max(0, orig.self_alloc_bytes || 0);
+        agg.selfAllocCount += Math.max(0, orig.self_alloc_count || 0);
+        if (hasFreed) {
+          agg.selfFreedBytes += Math.max(0, orig.self_freed_bytes || 0);
+        }
+      }
+
       if (orig.children && orig.children.length > 0) {
         for (let i = orig.children.length - 1; i >= 0; i--) {
           stack.push({ origId: orig.children[i], parentAgg: agg, depth: depth + 1 });
@@ -1616,18 +1768,27 @@
       }
     }
 
-    // Bottom-up post-order sum of signed self memory (positive growth and negative released separately)
+    // Bottom-up post-order sum of non-negative self metrics (growth, released, alloc bytes, alloc count, freed)
     // so parent widths never cancel across siblings or double-count across recursion.
     for (let i = allAgg.length - 1; i >= 0; i--) {
       const agg = allAgg[i];
       let sg = agg.selfGrowth;
       let sr = agg.selfReleased;
+      let sab = agg.selfAllocBytes;
+      let sac = agg.selfAllocCount;
+      let sfb = agg.selfFreedBytes;
       for (let c = 0; c < agg.children.length; c++) {
         sg += agg.children[c].subtreeGrowth;
         sr += agg.children[c].subtreeReleased;
+        sab += agg.children[c].subtreeAllocBytes;
+        sac += agg.children[c].subtreeAllocCount;
+        sfb += agg.children[c].subtreeFreedBytes;
       }
       agg.subtreeGrowth = sg;
       agg.subtreeReleased = sr;
+      agg.subtreeAllocBytes = sab;
+      agg.subtreeAllocCount = sac;
+      agg.subtreeFreedBytes = sfb;
     }
 
     state.aggLayouts = {
@@ -1637,6 +1798,12 @@
         : { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
       mem_released: hasMemory
         ? layoutAggMetric(virtualRoot, "mem_released")
+        : { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
+      alloc_bytes: hasAlloc
+        ? layoutAggMetric(virtualRoot, "alloc_bytes")
+        : { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
+      alloc_count: hasAlloc
+        ? layoutAggMetric(virtualRoot, "alloc_count")
         : { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
     };
   }
@@ -2085,6 +2252,20 @@
           )
         : "";
 
+    const allocKpi = a.has_total_alloc
+      ? `<span class="mem-alloc" title="Total ZendMM allocated bytes from RequestBegin to RequestEnd (${fmtCount(a.total_alloc_count)} allocations${a.total_freed_bytes !== null && a.total_freed_bytes !== undefined ? `, ${fmtBytes(a.total_freed_bytes)} freed` : ""})">${fmtBytes(a.total_alloc_bytes)}</span> <span class="muted">(${fmtAllocCount(a.total_alloc_count)})</span>`
+      : a.has_alloc
+        ? '<span class="badge badge-warn" title="Trace truncated before RequestEnd; per-span allocation metrics remain available">partial</span>'
+        : '<span class="muted" title="Enable inspector.alloc_tracking=1 to capture ZendMM allocator totals">N/A</span>';
+    const allocDelta =
+      base && a.has_total_alloc && base.has_total_alloc && base.total_alloc_bytes !== null
+        ? formatDeltaHtml(
+            a.total_alloc_bytes - base.total_alloc_bytes,
+            (v) => fmtBytes(v),
+            base.total_alloc_bytes
+          )
+        : "";
+
     const errKpiBadges = [];
     if (!hasErrCapture) {
       errKpiBadges.push(
@@ -2148,6 +2329,7 @@
       ["Duration", `${fmtMs(s.duration_ns)} ms`, durDelta],
       ["Peak Memory", fmtMem(s.peak_memory_bytes), memDelta],
       ["Net Memory", netMemKpi, netMemDelta],
+      ["Allocated", allocKpi, allocDelta],
       ["Calls", String(a.total_calls), callDelta],
       ["SQL Queries", sqlKpi, sqlDelta],
       ["SQL Health", sqlHealthKpi, healthDelta],
@@ -2299,9 +2481,12 @@
       els.btnMatchPrev.classList.add("hidden");
       els.btnMatchNext.classList.add("hidden");
     } else {
-      state.searchSummaryText = isMemoryFlameMetric(effMetric)
-        ? `${fmtBytes(matchedVal)} (${pct}%)`
-        : `${fmtMs(matchedVal)} ms (${pct}%)`;
+      state.searchSummaryText =
+        effMetric === "alloc_count"
+          ? `${fmtAllocCount(matchedVal)} (${pct}%)`
+          : isNonTimeFlameMetric(effMetric)
+            ? `${fmtBytes(matchedVal)} (${pct}%)`
+            : `${fmtMs(matchedVal)} ms (${pct}%)`;
       els.flameSearchInfo.textContent =
         `${state.searchMatches.length} matches · ${state.searchSummaryText}`;
       els.flameSearchInfo.classList.remove("hidden");
@@ -2332,8 +2517,8 @@
     }
     state.rangeSelect = null;
     const dur = Math.max(1, m.endNs - m.startNs);
-    const isMem = isMemoryFlameMetric(effectiveFlameMetric());
-    const pad = isMem ? dur * 0.25 : Math.max(dur * 1.2, 20_000);
+    const isNonTime = isNonTimeFlameMetric(effectiveFlameMetric());
+    const pad = isNonTime ? dur * 0.25 : Math.max(dur * 1.2, 20_000);
     const total = activeTotalDurNs();
     renderSpanInspector();
     zoomToSelectedSpan(Math.max(0, m.startNs - pad), Math.min(total, m.endNs + pad));
@@ -2367,7 +2552,7 @@
 
   function clampViewport(startNs, endNs) {
     const total = activeTotalDurNs();
-    const minSpan = isMemoryFlameMetric(effectiveFlameMetric())
+    const minSpan = isNonTimeFlameMetric(effectiveFlameMetric())
       ? Math.min(total, 1)
       : Math.min(total, 1_000);
     const span = clamp(endNs - startNs, minSpan, total);
@@ -2436,7 +2621,7 @@
     const curEnd = state.zoomEndNs;
     const curSpan = Math.max(1, curEnd - curStart);
     const anchorNs = curStart + frac * curSpan;
-    const minSpan = isMemoryFlameMetric(effectiveFlameMetric())
+    const minSpan = isNonTimeFlameMetric(effectiveFlameMetric())
       ? Math.min(total, 1)
       : Math.min(total, 1_000);
     const nextSpan = clamp(curSpan * factor, minSpan, total);
@@ -2508,6 +2693,16 @@
     const rowH = FLAME_ROW_H;
     if (y < viewTop + FLAME_PAD_TOP || y + rowH > viewTop + viewH - 6) {
       wrap.scrollTop = Math.max(0, Math.round(y - Math.max(FLAME_PAD_TOP, (viewH - rowH) / 2)));
+    }
+    // The KPI strip and inspector can also force the outer tab to scroll.
+    const panel = wrap.closest(".tab-panel");
+    if (panel && panel.scrollHeight > panel.clientHeight) {
+      const bounds = panel.getBoundingClientRect();
+      const rowTop = els.canvas.getBoundingClientRect().top + y;
+      const minTop = Math.max(0, bounds.top) + 6;
+      const maxTop = Math.min(window.innerHeight, bounds.bottom) - rowH - 6;
+      if (rowTop < minTop) panel.scrollTop += Math.floor(rowTop - minTop);
+      else if (rowTop > maxTop) panel.scrollTop += Math.ceil(rowTop - maxTop);
     }
   }
 
@@ -2603,11 +2798,11 @@
       const availH = Math.max(1, height - 4);
       const rowStep = Math.min(4.5, availH / maxRows);
       const barH = Math.max(1, rowStep - 0.35);
-      const isMem = isMemoryFlameMetric(effMetric);
+      const isNonTime = isNonTimeFlameMetric(effMetric);
       const rowLastX = new Map();
       // Pass 1: draw passive/container frames (or all frames in time mode);
-      // Pass 2 (memory mode only): overlay active self-memory frames so deep leaves stay visible.
-      const passes = isMem ? [false, true] : [null];
+      // Pass 2 (memory/alloc modes): overlay active self-metric frames so deep leaves stay visible.
+      const passes = isNonTime ? [false, true] : [null];
       for (const wantActive of passes) {
         rowLastX.clear();
         for (const a of layout.nodes) {
@@ -2766,7 +2961,12 @@
       ctx.lineTo(rx0 + rw - 0.5, state.sceneH);
       ctx.stroke();
 
-      const deltaText = `Δ ${fmtDur(state.rangeSelect.endNs - state.rangeSelect.startNs)}`;
+      const effMetricRange = effectiveFlameMetric();
+      const rangeDeltaVal = state.rangeSelect.endNs - state.rangeSelect.startNs;
+      const deltaText =
+        state.viewMode === "flame" && isNonTimeFlameMetric(effMetricRange)
+          ? `Δ ${effMetricRange === "alloc_count" ? fmtAllocCount(rangeDeltaVal) : fmtBytes(rangeDeltaVal)}`
+          : `Δ ${fmtDur(rangeDeltaVal)}`;
       ctx.font = "11px ui-monospace, monospace";
       const tw = ctx.measureText(deltaText).width + 12;
       const lx = clamp(rx0 + rw / 2 - tw / 2, 4, state.sceneW - tw - 4);
@@ -2802,9 +3002,11 @@
       const effMetric = effectiveFlameMetric();
       const label =
         state.viewMode === "flame"
-          ? isMemoryFlameMetric(effMetric)
-            ? `${((tsNs * 100) / activeTotalDurNs()).toFixed(1)}% · ${fmtBytes(tsNs)}`
-            : `${((tsNs * 100) / activeTotalDurNs()).toFixed(1)}% · ${fmtMs(tsNs)} ms`
+          ? effMetric === "alloc_count"
+            ? `${((tsNs * 100) / activeTotalDurNs()).toFixed(1)}% · ${fmtAllocCount(tsNs)}`
+            : isNonTimeFlameMetric(effMetric)
+              ? `${((tsNs * 100) / activeTotalDurNs()).toFixed(1)}% · ${fmtBytes(tsNs)}`
+              : `${((tsNs * 100) / activeTotalDurNs()).toFixed(1)}% · ${fmtMs(tsNs)} ms`
           : `${fmtMs(tsNs)} ms`;
       ctx.font = "11px ui-monospace, monospace";
       const pillW = ctx.measureText(label).width + 12;
@@ -3030,6 +3232,16 @@
           aggLayout.totalWeight > 0
             ? `Memory Released · -${fmtBytes(viewSpan)} (${((viewSpan * 100) / activeTotalDurNs()).toFixed(1)}%)`
             : "Memory Released · 0 B";
+      } else if (effMetric === "alloc_bytes") {
+        els.zoomInfo.textContent =
+          aggLayout.totalWeight > 0
+            ? `Alloc Bytes · ${fmtBytes(viewSpan)} (${((viewSpan * 100) / activeTotalDurNs()).toFixed(1)}%)`
+            : "Alloc Bytes · 0 B";
+      } else if (effMetric === "alloc_count") {
+        els.zoomInfo.textContent =
+          aggLayout.totalWeight > 0
+            ? `Alloc Count · ${fmtAllocCount(viewSpan)} (${((viewSpan * 100) / activeTotalDurNs()).toFixed(1)}%)`
+            : "Alloc Count · 0 allocs";
       } else {
         els.zoomInfo.textContent = `Left-Heavy · ${fmtDur(viewSpan)} (${((viewSpan * 100) / activeTotalDurNs()).toFixed(1)}%)`;
       }
@@ -3071,7 +3283,9 @@
             ? "No positive self memory growth recorded in this trace."
             : effMetric === "mem_released"
               ? "No memory release (negative self memory) recorded in this trace."
-              : "No function spans recorded in this trace.";
+              : effMetric === "alloc_bytes" || effMetric === "alloc_count"
+                ? "No ZendMM allocations recorded in observed function spans."
+                : "No function spans recorded in this trace.";
         ctx.fillText(emptyMsg, parentWidth / 2, Math.max(90, cssHeight / 2));
         ctx.textAlign = "left";
         renderFlameOverlay();
@@ -3130,12 +3344,7 @@
           ctx.clip();
           ctx.fillStyle = "#f8fafc";
           const pct = ((agg.weight * 100) / totalAgg).toFixed(1);
-          const metricVal =
-            effMetric === "mem_growth"
-              ? fmtGrowthBytes(agg.weight)
-              : effMetric === "mem_released"
-                ? fmtReleasedBytes(agg.weight)
-                : fmtDur(agg.totalWallNs);
+          const metricVal = fmtFlameWeight(effMetric, agg.weight);
           const suffix = `(${metricVal} · ${pct}%${agg.callCount > 1 ? ` · x${agg.callCount}` : ""})`;
           const label = formatSpanLabel(ctx, sym.name, suffix, w - 10);
           ctx.fillText(label, x0 + 5, y + 16);
@@ -3510,6 +3719,28 @@
 
     if (state.rangeSelect && state.rangeSelect.endNs > state.rangeSelect.startNs) {
       const { startNs, endNs } = state.rangeSelect;
+      const effMetricRange = effectiveFlameMetric();
+      if (state.viewMode === "flame" && isNonTimeFlameMetric(effMetricRange)) {
+        const deltaVal = endNs - startNs;
+        const pct = ((deltaVal * 100) / activeTotalDurNs()).toFixed(1);
+        const rangeLabel =
+          effMetricRange === "alloc_count"
+            ? `${fmtAllocCount(deltaVal)} (${pct}%)`
+            : `${fmtBytes(deltaVal)} (${pct}%)`;
+        el.className = "span-inspector is-range";
+        el.innerHTML = `
+          <div class="inspector-top">
+            <div class="inspector-title">
+              <span class="badge badge-accent">Range Selection</span>
+              <span>Δ ${rangeLabel}</span>
+            </div>
+            <div class="inspector-actions">
+              <button class="btn btn-sm btn-primary" data-insp-act="zoom-range">Zoom to Range (F)</button>
+              <button class="btn btn-sm" data-insp-act="close">Clear</button>
+            </div>
+          </div>`;
+        return;
+      }
       let callsIn = 0;
       for (const n of d.nodes) {
         if (n.end_ns >= startNs && n.start_ns <= endNs) callsIn++;
@@ -3622,6 +3853,8 @@
       const pct = ((a.weight * 100) / activeTotalDurNs()).toFixed(1);
       const avgNs = a.totalWallNs / Math.max(1, a.callCount);
       const hasMem = Boolean(d.analysis && d.analysis.has_memory);
+      const hasAlloc = Boolean(d.analysis && d.analysis.has_alloc);
+      const hasFreed = hasAlloc && hasMem;
       const avgMemStr = hasMem ? fmtSignedBytes(a.netMemSigned / Math.max(1, a.callCount)) : "N/A";
       const memMetaHtml = hasMem
         ? `<span>Net Mem: <strong class="${memSignClass(a.netMemSigned)}">${fmtSignedBytes(a.netMemSigned)}</strong></span>` +
@@ -3630,12 +3863,24 @@
           `<span>Subtree Growth: <strong class="${a.subtreeGrowth > 0 ? "mem-growth" : "delta-neutral"}">${fmtGrowthBytes(a.subtreeGrowth)}</strong></span>` +
           `<span>Subtree Released: <strong class="${a.subtreeReleased > 0 ? "mem-released" : "delta-neutral"}">${fmtReleasedBytes(a.subtreeReleased)}</strong></span>`
         : `<span>Memory: <strong class="muted">N/A</strong></span>`;
+      const allocMetaHtml = hasAlloc
+        ? `<span>Alloc Bytes: <strong class="${a.subtreeAllocBytes > 0 ? "mem-alloc" : "delta-neutral"}">${fmtBytes(a.subtreeAllocBytes)}</strong> (self: <strong>${fmtBytes(a.selfAllocBytes)}</strong>)</span>` +
+          `<span>Alloc Count: <strong class="${a.subtreeAllocCount > 0 ? "mem-count" : "delta-neutral"}">${fmtCount(a.subtreeAllocCount)}</strong> (self: <strong>${fmtCount(a.selfAllocCount)}</strong>)</span>` +
+          (hasFreed
+            ? `<span>Freed: <strong class="${a.subtreeFreedBytes > 0 ? "mem-released" : "delta-neutral"}">${fmtBytes(a.subtreeFreedBytes)}</strong></span>`
+            : `<span>Freed: <strong class="muted">N/A</strong></span>`)
+        : `<span>Allocated: <strong class="muted">N/A</strong></span>`;
       const metricTag =
         effMetric === "mem_growth"
           ? `<span class="badge badge-warn">Growth ${pct}%</span>`
           : effMetric === "mem_released"
             ? `<span class="badge badge-ok">Released ${pct}%</span>`
-            : "";
+            : effMetric === "alloc_bytes"
+              ? `<span class="badge badge-accent">Alloc Bytes ${pct}%</span>`
+              : effMetric === "alloc_count"
+                ? `<span class="badge badge-accent">Alloc Count ${pct}%</span>`
+                : "";
+      const noteHtml = hasAlloc ? ALLOC_MEM_NOTE_HTML : hasMem ? OBSERVER_MEM_NOTE_HTML : "";
 
       el.className = "span-inspector";
       el.innerHTML = `
@@ -3660,8 +3905,9 @@
           <span>Total Obs Self: <strong>${fmtDur(a.totalSelfNs)}</strong></span>
           <span>Avg/Call: <strong>${fmtDur(avgNs)}</strong></span>
           ${memMetaHtml}
+          ${allocMetaHtml}
         </div>
-        ${hasMem ? OBSERVER_MEM_NOTE_HTML : ""}`;
+        ${noteHtml}`;
       return;
     }
 
@@ -3674,6 +3920,7 @@
       const sym = d.symbols[String(n.symbol_id)] || { name: "<unknown>", filename: "", line: 0 };
       const loc = sym.filename ? `${sym.filename}:${sym.line}` : "(internal)";
       const hasMem = Boolean(d.analysis && d.analysis.has_memory);
+      const hasAlloc = Boolean(d.analysis && d.analysis.has_alloc);
       const badges = [];
       if (n.fiber_id > 0) badges.push(`<span class="badge badge-accent">fiber=${n.fiber_id}</span>`);
       if ((n.flags & 1) !== 0) badges.push('<span class="badge badge-muted">internal</span>');
@@ -3685,6 +3932,14 @@
           `<span>Self Mem: <strong class="${memSignClass(n.self_memory_bytes)}">${fmtSignedBytes(n.self_memory_bytes)}</strong></span>`
         : `<span>Net Mem: <strong class="muted">N/A</strong></span>` +
           `<span>Self Mem: <strong class="muted">N/A</strong></span>`;
+      const allocMetaHtml = hasAlloc
+        ? `<span>Alloc: <strong class="${(n.alloc_bytes || 0) > 0 ? "mem-alloc" : "delta-neutral"}">${fmtBytes(n.alloc_bytes)}</strong> (self: <strong>${fmtBytes(n.self_alloc_bytes)}</strong>)</span>` +
+          `<span>Allocs: <strong class="${(n.alloc_count || 0) > 0 ? "mem-count" : "delta-neutral"}">${fmtCount(n.alloc_count)}</strong> (self: <strong>${fmtCount(n.self_alloc_count)}</strong>)</span>` +
+          (n.freed_bytes !== null && n.freed_bytes !== undefined
+            ? `<span>Freed: <strong class="${n.freed_bytes > 0 ? "mem-released" : "delta-neutral"}">${fmtBytes(n.freed_bytes)}</strong></span>`
+            : `<span>Freed: <strong class="muted">N/A</strong></span>`)
+        : `<span>Alloc: <strong class="muted">N/A</strong></span>`;
+      const noteHtml = hasAlloc ? ALLOC_MEM_NOTE_HTML : hasMem ? OBSERVER_MEM_NOTE_HTML : "";
 
       el.className = `span-inspector${(n.flags & 2) !== 0 ? " is-error" : ""}`;
       el.innerHTML = `
@@ -3710,8 +3965,9 @@
           ${n.suspended_ns > 0 ? `<span>Susp: <strong>${fmtDur(n.suspended_ns)}</strong></span>` : ""}
           ${n.unobserved_ns > 0 ? `<span>Unobs: <strong>${fmtDur(n.unobserved_ns)}</strong></span>` : ""}
           ${memMetaHtml}
+          ${allocMetaHtml}
         </div>
-        ${hasMem ? OBSERVER_MEM_NOTE_HTML : ""}`;
+        ${noteHtml}`;
       return;
     }
 
@@ -4534,6 +4790,8 @@
     const d = state.detail;
     if (!d) return;
     const hasMem = Boolean(d.analysis && d.analysis.has_memory);
+    const hasAlloc = Boolean(d.analysis && d.analysis.has_alloc);
+    const hasFreed = hasAlloc && hasMem;
 
     const noteParts = [];
     if (d.summary.mode === "always_on") {
@@ -4541,10 +4799,17 @@
     }
     if (hasMem) {
       noteParts.push(
-        "Net/Self/Growth/Released memory columns are signed Zend memory deltas at observer FuncEnd (before local variable cleanup), not total allocated bytes."
+        "Net/Self/Growth/Released columns are signed Zend memory deltas at observer FuncEnd (retained memory)."
       );
     } else {
-      noteParts.push("Memory capture is disabled for this trace (memory columns show N/A).");
+      noteParts.push("Memory capture is disabled for this trace (memory delta columns show N/A).");
+    }
+    if (hasAlloc) {
+      noteParts.push(
+        "Alloc/Self Alloc/Allocs/Self Allocs columns are cumulative ZendMM allocator totals (including transient allocations freed before return)."
+      );
+    } else {
+      noteParts.push("Allocator tracking is disabled for this trace (enable inspector.alloc_tracking=1 for Alloc columns).");
     }
     noteParts.push("Click any row to highlight on Timeline.");
     els.hotspotsNote.textContent = noteParts.join(" ");
@@ -4565,9 +4830,16 @@
       "growth_memory_bytes",
       "released_memory_bytes",
     ].includes(state.sortKey);
+    const isAllocSort = [
+      "alloc_bytes",
+      "self_alloc_bytes",
+      "alloc_count",
+      "self_alloc_count",
+    ].includes(state.sortKey);
+    const isFreedSort = state.sortKey === "freed_bytes";
 
     rows.sort((a, b) => {
-      if (isMemSort && !hasMem) {
+      if ((isMemSort && !hasMem) || (isAllocSort && !hasAlloc) || (isFreedSort && !hasFreed)) {
         return (b.observed_self_ns ?? 0) - (a.observed_self_ns ?? 0);
       }
       const av = a[state.sortKey] ?? 0;
@@ -4593,6 +4865,22 @@
         const releasedCell = hasMem
           ? `<td class="num ${h.released_memory_bytes > 0 ? "mem-released" : "delta-neutral"}">${fmtReleasedBytes(h.released_memory_bytes)}</td>`
           : '<td class="num muted">N/A</td>';
+        const allocCell =
+          hasAlloc && h.alloc_bytes !== null && h.alloc_bytes !== undefined
+            ? `<td class="num ${h.alloc_bytes > 0 ? "mem-alloc" : "delta-neutral"}" title="Max single call: ${fmtBytes(h.max_alloc_bytes || 0)}">${fmtBytes(h.alloc_bytes)}</td>`
+            : '<td class="num muted">N/A</td>';
+        const selfAllocCell =
+          hasAlloc && h.self_alloc_bytes !== null && h.self_alloc_bytes !== undefined
+            ? `<td class="num ${h.self_alloc_bytes > 0 ? "mem-alloc" : "delta-neutral"}">${fmtBytes(h.self_alloc_bytes)}</td>`
+            : '<td class="num muted">N/A</td>';
+        const allocCountCell =
+          hasAlloc && h.alloc_count !== null && h.alloc_count !== undefined
+            ? `<td class="num ${h.alloc_count > 0 ? "mem-count" : "delta-neutral"}" title="Self allocs: ${fmtCount(h.self_alloc_count || 0)}">${fmtCount(h.alloc_count)}</td>`
+            : '<td class="num muted">N/A</td>';
+        const freedCell =
+          hasFreed && h.freed_bytes !== null && h.freed_bytes !== undefined
+            ? `<td class="num ${h.freed_bytes > 0 ? "mem-released" : "delta-neutral"}" title="Self freed: ${fmtBytes(h.self_freed_bytes || 0)}">${fmtBytes(h.freed_bytes)}</td>`
+            : '<td class="num muted">N/A</td>';
         const hl = state.highlightedHotspotSymbolIds.has(h.symbol_id) ? " row-highlight" : "";
         return `
           <tr class="clickable-row${hl}" data-hotspot-name="${esc(h.name)}" data-hotspot-file="${esc(h.filename || "")}" data-hotspot-sym-id="${h.symbol_id}" title="Click to highlight on Timeline">
@@ -4609,6 +4897,13 @@
             ${selfCell}
             ${growthCell}
             ${releasedCell}
+            ${allocCell}
+            ${selfAllocCell}
+            ${allocCountCell}
+            ${hasAlloc && h.self_alloc_count != null
+                ? `<td class="num ${h.self_alloc_count > 0 ? "mem-count" : "delta-neutral"}">${fmtCount(h.self_alloc_count)}</td>`
+                : '<td class="num muted">N/A</td>'}
+            ${freedCell}
           </tr>`;
       })
       .join("");
@@ -4675,13 +4970,20 @@
       if (node.unclosed) badges.push('<span class="badge badge-warn">unclosed</span>');
 
       const hasMem = Boolean(d.analysis && d.analysis.has_memory);
+      const hasAlloc = Boolean(d.analysis && d.analysis.has_alloc);
       const memSuffix = hasMem
         ? ` net_mem=${fmtSignedBytes(node.net_memory_bytes)} self_mem=${fmtSignedBytes(node.self_memory_bytes)}`
         : "";
+      const allocSuffix =
+        hasAlloc && node.alloc_bytes !== null && node.alloc_bytes !== undefined
+          ? ` alloc=${fmtBytes(node.alloc_bytes)} self_alloc=${fmtBytes(node.self_alloc_bytes || 0)} allocs=${fmtCount(node.alloc_count || 0)}`
+          : "";
       const metrics =
         (node.suspended_ns > 0
           ? `wall=${fmtMs(node.wall_ns)}ms active=${fmtMs(node.active_ns)}ms susp=${fmtMs(node.suspended_ns)}ms self=${fmtMs(node.observed_self_ns)}ms`
-          : `wall=${fmtMs(node.wall_ns)}ms self=${fmtMs(node.observed_self_ns)}ms`) + memSuffix;
+          : `wall=${fmtMs(node.wall_ns)}ms self=${fmtMs(node.observed_self_ns)}ms`) +
+        memSuffix +
+        allocSuffix;
 
       const childHint = hasChildren && !isExpanded ? ` <span class="muted">(${node.children.length})</span>` : "";
       const padLeft = 10 + depth * 20;
@@ -4811,6 +5113,8 @@
         const prevDur = state.baseline.duration_ns;
         const prevTot = state.baseline.total_net_memory_bytes;
         const prevHas = state.baseline.has_total_net_memory;
+        const prevAlloc = state.baseline.total_alloc_bytes;
+        const prevHasAlloc = state.baseline.has_total_alloc;
         const prevErrCap = state.baseline.has_error_capture;
         const prevErrTrunc = state.baseline.errors_truncated;
         const prevErrLoaded = state.baseline.err_loaded;
@@ -4826,6 +5130,19 @@
         state.baseline.total_net_memory_bytes = data.meta.base_has_total_net_memory
           ? data.meta.base_net_memory_bytes
           : null;
+        state.baseline.has_alloc = Boolean(data.meta.base_has_alloc);
+        state.baseline.has_total_alloc = Boolean(data.meta.base_has_total_alloc);
+        state.baseline.total_alloc_bytes = data.meta.base_has_total_alloc
+          ? data.meta.base_alloc_bytes
+          : null;
+        state.baseline.total_alloc_count = data.meta.base_has_total_alloc
+          ? data.meta.base_alloc_count
+          : null;
+        state.baseline.total_freed_bytes =
+          data.meta.base_has_total_alloc && data.meta.base_has_total_net_memory
+            ? data.meta.base_freed_bytes
+            : null;
+        state.baseline.alloc_loaded = true;
         state.baseline.has_error_capture = data.meta.base_has_error_capture !== false;
         state.baseline.errors_truncated = Boolean(data.meta.base_errors_truncated);
         state.baseline.err_loaded = true;
@@ -4840,6 +5157,8 @@
           prevDur !== state.baseline.duration_ns ||
           prevHas !== state.baseline.has_total_net_memory ||
           prevTot !== state.baseline.total_net_memory_bytes ||
+          prevHasAlloc !== state.baseline.has_total_alloc ||
+          prevAlloc !== state.baseline.total_alloc_bytes ||
           prevErrCap !== state.baseline.has_error_capture ||
           prevErrTrunc !== state.baseline.errors_truncated ||
           prevErrLoaded !== state.baseline.err_loaded ||
@@ -4952,6 +5271,18 @@
     } else if (Boolean(meta.base_has_memory) !== Boolean(meta.target_has_memory)) {
       warnings.push(
         `Memory capture enabled on only one side (Base=${meta.base_has_memory ? "on" : "off"}, Target=${meta.target_has_memory ? "on" : "off"}); memory deltas show N/A.`
+      );
+    }
+    if (meta.alloc_comparable && !meta.total_alloc_comparable) {
+      const miss = [];
+      if (!meta.base_has_total_alloc) miss.push(`Base #${cmp.base.id}`);
+      if (!meta.target_has_total_alloc) miss.push(`Target #${cmp.target.id}`);
+      warnings.push(
+        `Request-level Allocated Delta is partial (N/A) because ${miss.join(" and ")} missed RequestEnd due to truncation; per-function observed allocation deltas remain available.`
+      );
+    } else if (Boolean(meta.base_has_alloc) !== Boolean(meta.target_has_alloc)) {
+      warnings.push(
+        `Allocator tracking enabled on only one side (Base=${meta.base_has_alloc ? "on" : "off"}, Target=${meta.target_has_alloc ? "on" : "off"}); allocation deltas show N/A.`
       );
     }
     const warningHtml = warnings
@@ -5377,7 +5708,7 @@
       if (item.category === "redis") return hasRedis || redisCmds.length > 0;
       if (item.category === "database") return hasQueries || queries.length > 0;
       if (item.category === "network") return hasHttp || httpReqs.length > 0;
-      if (item.category === "memory") return detailHasMemory() || hasNodes || hasSyms;
+      if (item.category === "memory") return detailHasMemory() || detailHasAlloc() || hasNodes || hasSyms;
       if (item.category === "php") return hasNodes || hasSyms;
       return hasNodes;
     };
@@ -5507,6 +5838,25 @@
           }
         </div>
         <div class="kpi">
+          <div class="kpi-label">Allocated Delta</div>
+          ${
+            meta.total_alloc_comparable && del.alloc_bytes !== null && del.alloc_bytes !== undefined
+              ? `<div class="kpi-value ${deltaClass(del.alloc_bytes)}">${fmtSignedBytes(del.alloc_bytes)}</div>` +
+                `<div class="kpi-delta neutral">${fmtBytes(meta.base_alloc_bytes)} &rarr; ${fmtBytes(meta.target_alloc_bytes)} · ${fmtSignedCount(del.alloc_count)} allocs</div>`
+              : meta.alloc_comparable
+                ? '<div class="kpi-value"><span class="badge badge-warn">partial (N/A)</span></div>' +
+                  '<div class="kpi-delta neutral">RequestEnd truncated · per-function alloc deltas below</div>'
+                : '<div class="kpi-value muted">N/A</div>' +
+                  `<div class="kpi-delta neutral">${
+                    !meta.base_has_alloc && !meta.target_has_alloc
+                      ? "alloc tracking disabled"
+                      : !meta.base_has_alloc
+                        ? "base has no alloc data"
+                        : "target has no alloc data"
+                  }</div>`
+          }
+        </div>
+        <div class="kpi">
           <div class="kpi-label">Calls Delta</div>
           <div class="kpi-value ${deltaClass(del.total_calls)}">${fmtSignedInt(del.total_calls)}</div>
           <div class="kpi-delta neutral">${cmp.base.total_calls} &rarr; ${cmp.target.total_calls}</div>
@@ -5579,6 +5929,7 @@
         <table class="data-table">
           <thead>
             <tr>
+              <th class="sticky-symbol">Symbol</th>
               <th>Status</th>
               ${sortHdr("delta_calls", "Δ Calls")}
               ${sortHdr("base_self_ns", "Base Self")}
@@ -5587,13 +5938,14 @@
               ${sortHdr("delta_wall_ns", "Δ Wall")}
               ${sortHdr("delta_self_memory_bytes", "Δ Self Mem")}
               ${sortHdr("delta_net_memory_bytes", "Δ Net Mem")}
-              <th>Symbol</th>
+              ${sortHdr("delta_self_alloc_bytes", "Δ Self Alloc")}
+              ${sortHdr("delta_alloc_count", "Δ Allocs")}
             </tr>
           </thead>
           <tbody>
             ${
               fnRows.length === 0
-                ? '<tr><td colspan="9" class="muted">No functions match this filter.</td></tr>'
+                ? '<tr><td colspan="11" class="muted">No functions match this filter.</td></tr>'
                 : fnRows
                     .map((f) => {
                       const loc = f.filename ? `<span class="sym-file">${esc(f.filename)}:${f.line}</span>` : "";
@@ -5609,8 +5961,17 @@
                         f.has_memory && f.delta_net_memory_bytes !== null
                           ? `<td class="num ${deltaClass(f.delta_net_memory_bytes)}" title="Base: ${fmtSignedBytes(f.base_net_memory_bytes)} -> Target: ${fmtSignedBytes(f.target_net_memory_bytes)}">${fmtSignedBytes(f.delta_net_memory_bytes)}</td>`
                           : '<td class="num muted">N/A</td>';
+                      const dSelfAllocCell =
+                        f.has_alloc && f.delta_self_alloc_bytes !== null && f.delta_self_alloc_bytes !== undefined
+                          ? `<td class="num ${deltaClass(f.delta_self_alloc_bytes)}" title="Base: ${fmtBytes(f.base_self_alloc_bytes || 0)} -> Target: ${fmtBytes(f.target_self_alloc_bytes || 0)} (inclusive Δ ${fmtSignedBytes(f.delta_alloc_bytes)})">${fmtSignedBytes(f.delta_self_alloc_bytes)}</td>`
+                          : '<td class="num muted">N/A</td>';
+                      const dAllocCountCell =
+                        f.has_alloc && f.delta_alloc_count !== null && f.delta_alloc_count !== undefined
+                          ? `<td class="num ${deltaClass(f.delta_alloc_count)}" title="Base: ${fmtCount(f.base_alloc_count || 0)} -> Target: ${fmtCount(f.target_alloc_count || 0)} (self Δ ${fmtSignedCount(f.delta_self_alloc_count)})">${fmtSignedCount(f.delta_alloc_count)}</td>`
+                          : '<td class="num muted">N/A</td>';
                       return `
                         <tr${clickable}>
+                          <td class="sticky-symbol" title="${esc(f.name + (f.filename ? " (" + f.filename + ":" + f.line + ")" : ""))}">${esc(f.name)}${loc}</td>
                           <td>${diffStatusBadge(f.status)}</td>
                           <td class="num ${deltaClass(f.delta_calls)}">${fmtSignedInt(f.delta_calls)} <span class="muted">(${f.base_calls}&rarr;${f.target_calls})</span></td>
                           <td class="num">${fmtDur(f.base_self_ns)}</td>
@@ -5619,7 +5980,8 @@
                           <td class="num ${deltaClass(f.delta_wall_ns)}">${fmtSignedDur(f.delta_wall_ns)}</td>
                           ${dSelfMemCell}
                           ${dNetMemCell}
-                          <td>${esc(f.name)}${loc}</td>
+                          ${dSelfAllocCell}
+                          ${dAllocCountCell}
                         </tr>`;
                     })
                     .join("")
@@ -6362,6 +6724,12 @@
         has_total_net_memory: false,
         total_net_memory_bytes: null,
         mem_loaded: false,
+        has_alloc: false,
+        has_total_alloc: false,
+        total_alloc_bytes: null,
+        total_alloc_count: null,
+        total_freed_bytes: null,
+        alloc_loaded: false,
         total_calls: 0,
         total_queries: 0,
         total_query_ns: 0,
@@ -6389,7 +6757,12 @@
     activateTab("compare");
     closeTrends(false);
     selectTrace(targetId);
-    if (!state.baseline.mem_loaded || !state.baseline.err_loaded || !state.baseline.redis_loaded) {
+    if (
+      !state.baseline.mem_loaded ||
+      !state.baseline.alloc_loaded ||
+      !state.baseline.err_loaded ||
+      !state.baseline.redis_loaded
+    ) {
       hydrateBaselineMemory(baseId);
     }
   }
@@ -6600,6 +6973,7 @@
   function buildInsightActionsHtml(d, idx) {
     const { relNodes, relQueries, relHttp, relRedis, relSymbols, relErrors } = validRelatedForDiagnostic(d);
     const hasMem = detailHasMemory();
+    const hasAlloc = detailHasAlloc();
     const btns = [];
 
     if (d.category === "errors") {
@@ -6641,7 +7015,12 @@
         btns.push(`<button class="btn btn-sm" data-ins-action="hotspots" data-ins-idx="${idx}">View Hotspots</button>`);
       }
     } else if (d.category === "memory") {
-      if (hasMem) {
+      if (hasAlloc && (d.rule_id === "mem.alloc_hotspot" || d.rule_id === "mem.excessive_allocations" || d.rule_id === "mem.churn")) {
+        btns.push(`<button class="btn btn-sm" data-ins-action="alloc-count-flame" data-ins-idx="${idx}">Alloc Count Flame</button>`);
+        btns.push(`<button class="btn btn-sm" data-ins-action="alloc-flame" data-ins-idx="${idx}">Alloc Flame Graph</button>`);
+        btns.push(`<button class="btn btn-sm" data-ins-action="alloc-hotspots" data-ins-idx="${idx}">Alloc Hotspots</button>`);
+      }
+      if (hasMem && d.rule_id !== "mem.alloc_hotspot" && d.rule_id !== "mem.excessive_allocations") {
         btns.push(`<button class="btn btn-sm" data-ins-action="mem-flame" data-ins-idx="${idx}">Memory Flame Graph</button>`);
         if (d.rule_id === "mem.churn") {
           btns.push(`<button class="btn btn-sm" data-ins-action="mem-flame-released" data-ins-idx="${idx}">Released Flame</button>`);
@@ -6934,6 +7313,26 @@
       ${cardsHtml}`;
   }
 
+  // Match the default DiagnosisConfig thresholds. The daemon reports both
+  // measurements, but does not specify which one triggered the diagnostic.
+  function allocationInsightMetric(rule, symbols) {
+    if (rule === "mem.excessive_allocations") {
+      const a = state.detail.analysis;
+      return a.total_alloc_count / 250000 > a.total_alloc_bytes / (32 * 1024 * 1024)
+        ? "alloc_count" : "alloc_bytes";
+    }
+    if (rule === "mem.alloc_hotspot") {
+      const h = state.detail.hotspots.find((row) => row.symbol_id === symbols[0]);
+      if (h) {
+        const critical = h.self_alloc_count >= 500000 || h.self_alloc_bytes >= 64 * 1024 * 1024;
+        const countRatio = h.self_alloc_count / (critical ? 500000 : 100000);
+        const byteRatio = h.self_alloc_bytes / ((critical ? 64 : 8) * 1024 * 1024);
+        if (countRatio > byteRatio) return "alloc_count";
+      }
+    }
+    return "alloc_bytes";
+  }
+
   function applyHotspotSortHeader(sortKey) {
     state.sortKey = sortKey;
     state.sortDesc = true;
@@ -7125,15 +7524,25 @@
       return;
     }
 
-    if (action === "hotspots" || action === "mem-hotspots") {
+    if (action === "hotspots" || action === "mem-hotspots" || action === "alloc-hotspots") {
       const sortKey =
-        action === "mem-hotspots" && detailHasMemory()
-          ? d.rule_id === "mem.excessive_growth"
-            ? "net_memory_bytes"
-            : "growth_memory_bytes"
-          : "observed_self_ns";
+        action === "alloc-hotspots" && detailHasAlloc()
+          ? "self_" + allocationInsightMetric(d.rule_id, relSymbols)
+          : action === "mem-hotspots" && detailHasMemory()
+            ? d.rule_id === "mem.excessive_growth"
+              ? "net_memory_bytes"
+              : "growth_memory_bytes"
+            : "observed_self_ns";
       applyHotspotSortHeader(sortKey);
       state.highlightedHotspotSymbolIds = new Set(relSymbols);
+      if (action === "alloc-hotspots" && d.rule_id === "mem.excessive_allocations" && !relSymbols.length) {
+        // A request total can include work outside all observed spans.
+        let best = null;
+        for (const h of state.detail.hotspots) {
+          if (h[sortKey] > (best?.[sortKey] || 0)) best = h;
+        }
+        if (best) state.highlightedHotspotSymbolIds.add(best.symbol_id);
+      }
       state.dirtyTabs.hotspots = true;
       activateTab("hotspots");
       const firstRow = els.hotspotsBody.querySelector("tr.row-highlight");
@@ -7141,8 +7550,18 @@
       return;
     }
 
-    if ((action === "mem-flame" || action === "mem-flame-released") && detailHasMemory()) {
-      const targetMetric = action === "mem-flame-released" ? "mem_released" : "mem_growth";
+    if (
+      ((action === "mem-flame" || action === "mem-flame-released") && detailHasMemory()) ||
+      ((action === "alloc-flame" || action === "alloc-count-flame") && detailHasAlloc())
+    ) {
+      const targetMetric =
+        action === "alloc-count-flame"
+          ? "alloc_count"
+          : action === "alloc-flame"
+            ? "alloc_bytes"
+            : action === "mem-flame-released"
+              ? "mem_released"
+              : "mem_growth";
       setViewMode("flame");
       setFlameMetric(targetMetric);
       state.dirtyTabs.flame = true;
@@ -7387,7 +7806,12 @@
       state.dirtyTabs.compare = true;
       renderTraceList();
       renderDetail();
-      if (!state.baseline.mem_loaded || !state.baseline.err_loaded || !state.baseline.redis_loaded) {
+      if (
+        !state.baseline.mem_loaded ||
+        !state.baseline.alloc_loaded ||
+        !state.baseline.err_loaded ||
+        !state.baseline.redis_loaded
+      ) {
         hydrateBaselineMemory(baseId);
       }
     }
@@ -7427,7 +7851,12 @@
         state.compareSortKey = key;
         state.compareSortDesc = true;
       }
+      const wrap = th.closest(".table-wrap");
+      const left = wrap?.scrollLeft || 0;
+      const top = wrap?.scrollTop || 0;
       renderCompare();
+      const next = document.querySelector(`th[data-cmp-sort="${key}"]`)?.closest(".table-wrap");
+      if (next) next.scrollTo(left, top);
       return;
     }
 
@@ -7487,9 +7916,13 @@
           } else {
             activateTab("network");
           }
-        } else if (item.category === "memory" && detailHasMemory()) {
+        } else if (item.category === "memory" && (detailHasMemory() || detailHasAlloc())) {
+          const allocRule = ["mem.excessive_allocations", "mem.alloc_hotspot", "mem.churn"].includes(item.rule_id);
+          const targetMetric = allocRule && detailHasAlloc()
+            ? allocationInsightMetric(item.rule_id, relSymbols)
+            : detailHasMemory() ? "mem_growth" : "alloc_bytes";
           setViewMode("flame");
-          setFlameMetric("mem_growth");
+          setFlameMetric(targetMetric);
           state.dirtyTabs.flame = true;
           activateTab("flame");
           if (relSymbols.length > 0) {
@@ -7755,6 +8188,12 @@
   els.btnMetricTime.addEventListener("click", () => setFlameMetric("time"));
   els.btnMetricGrowth.addEventListener("click", () => setFlameMetric("mem_growth"));
   els.btnMetricReleased.addEventListener("click", () => setFlameMetric("mem_released"));
+  if (els.btnMetricAllocBytes) {
+    els.btnMetricAllocBytes.addEventListener("click", () => setFlameMetric("alloc_bytes"));
+  }
+  if (els.btnMetricAllocCount) {
+    els.btnMetricAllocCount.addEventListener("click", () => setFlameMetric("alloc_count"));
+  }
 
   // Flame search & color mode
   els.flameSearch.addEventListener("input", () => {
@@ -8227,7 +8666,10 @@
       origEndNs: state.zoomEndNs,
       origScrollTop: els.flameWrap.scrollTop,
       rangeAnchorNs: startTs,
-      isRange: e.shiftKey && state.viewMode === "timeline",
+      isRange:
+        e.shiftKey &&
+        (state.viewMode === "timeline" ||
+          (isNonTimeFlameMetric(effectiveFlameMetric()) && activeAggLayout().totalWeight > 0)),
       moved: false,
     };
   });
@@ -8253,22 +8695,33 @@
       const pct = ((a.weight * 100) / activeTotalDurNs()).toFixed(1);
       const loc = s.filename ? `${s.filename}:${s.line}` : "(internal)";
       const hasMem = Boolean(state.detail.analysis && state.detail.analysis.has_memory);
+      const hasAlloc = Boolean(state.detail.analysis && state.detail.analysis.has_alloc);
+      const hasFreed = hasAlloc && hasMem;
       const memLines = hasMem
         ? `<br>net mem: <span class="${memSignClass(a.netMemSigned)}">${fmtSignedBytes(a.netMemSigned)}</span> · self mem: <span class="${memSignClass(a.selfMemSigned)}">${fmtSignedBytes(a.selfMemSigned)}</span> · avg: ${fmtSignedBytes(a.netMemSigned / Math.max(1, a.callCount))}/call` +
           `<br>subtree growth: <span class="${a.subtreeGrowth > 0 ? "mem-growth" : "delta-neutral"}">${fmtGrowthBytes(a.subtreeGrowth)}</span> · released: <span class="${a.subtreeReleased > 0 ? "mem-released" : "delta-neutral"}">${fmtReleasedBytes(a.subtreeReleased)}</span>`
         : '<br>memory: <span class="muted">N/A</span>';
+      const allocLines = hasAlloc
+        ? `<br>alloc: <span class="${a.subtreeAllocBytes > 0 ? "mem-alloc" : "delta-neutral"}">${fmtBytes(a.subtreeAllocBytes)}</span> (self ${fmtBytes(a.selfAllocBytes)}) · count: <span class="${a.subtreeAllocCount > 0 ? "mem-count" : "delta-neutral"}">${fmtCount(a.subtreeAllocCount)}</span> (self ${fmtCount(a.selfAllocCount)})` +
+          (hasFreed ? ` · freed: ${fmtBytes(a.subtreeFreedBytes)}` : "")
+        : '<br>alloc: <span class="muted">N/A</span>';
       const headMetric =
         effMetric === "mem_growth"
           ? `growth: <span class="${a.weight > 0 ? "mem-growth" : "delta-neutral"}">${fmtGrowthBytes(a.weight)}</span> (${pct}%) · self growth: ${fmtGrowthBytes(a.selfWeight)}`
           : effMetric === "mem_released"
             ? `released: <span class="${a.weight > 0 ? "mem-released" : "delta-neutral"}">${fmtReleasedBytes(a.weight)}</span> (${pct}%) · self released: ${fmtReleasedBytes(a.selfWeight)}`
-            : `total wall: ${fmtDur(a.totalWallNs)} (${pct}%) · self: ${fmtDur(a.totalSelfNs)}`;
+            : effMetric === "alloc_bytes"
+              ? `alloc bytes: <span class="${a.weight > 0 ? "mem-alloc" : "delta-neutral"}">${fmtBytes(a.weight)}</span> (${pct}%) · self alloc: ${fmtBytes(a.selfWeight)}`
+              : effMetric === "alloc_count"
+                ? `alloc count: <span class="${a.weight > 0 ? "mem-count" : "delta-neutral"}">${fmtAllocCount(a.weight)}</span> (${pct}%) · self count: ${fmtCount(a.selfWeight)}`
+                : `total wall: ${fmtDur(a.totalWallNs)} (${pct}%) · self: ${fmtDur(a.totalSelfNs)}`;
       els.tooltip.innerHTML =
         `<strong>${esc(s.name)}</strong> <span class="badge badge-accent">×${a.callCount}</span>${a.unclosed ? ' <span class="badge badge-warn">partial</span>' : ""}<br>` +
         `<span class="muted">${esc(loc)}</span><br>` +
         `${headMetric}<br>` +
         `wall: ${fmtDur(a.totalWallNs)} · avg: ${fmtDur(a.totalWallNs / Math.max(1, a.callCount))}/call` +
-        memLines;
+        memLines +
+        allocLines;
     } else if (hit.query) {
       const q = hit.query;
       const loc = q.origin_file ? `${q.origin_file}:${q.origin_line}` : "(unknown origin)";
@@ -8308,20 +8761,30 @@
       const s = hit.sym;
       const loc = s.filename ? `${s.filename}:${s.line}` : "(internal)";
       const hasMem = Boolean(state.detail.analysis && state.detail.analysis.has_memory);
+      const hasAlloc = Boolean(state.detail.analysis && state.detail.analysis.has_alloc);
       const memLine = hasMem
         ? `<br>net mem: <span class="${memSignClass(n.net_memory_bytes)}">${fmtSignedBytes(n.net_memory_bytes)}</span> · self mem: <span class="${memSignClass(n.self_memory_bytes)}">${fmtSignedBytes(n.self_memory_bytes)}</span>`
         : '<br>memory: <span class="muted">N/A</span>';
+      const allocLine =
+        hasAlloc && n.alloc_bytes !== null && n.alloc_bytes !== undefined
+          ? `<br>alloc: <span class="${n.alloc_bytes > 0 ? "mem-alloc" : "delta-neutral"}">${fmtBytes(n.alloc_bytes)}</span> (self ${fmtBytes(n.self_alloc_bytes || 0)}) · allocs: <span class="${(n.alloc_count || 0) > 0 ? "mem-count" : "delta-neutral"}">${fmtCount(n.alloc_count || 0)}</span>` +
+            (n.freed_bytes !== null && n.freed_bytes !== undefined ? ` · freed: ${fmtBytes(n.freed_bytes)}` : "")
+          : '<br>alloc: <span class="muted">N/A</span>';
       els.tooltip.innerHTML =
         `<strong>${esc(s.name)}</strong>${n.unclosed ? ' <span class="badge badge-warn">partial</span>' : ""}<br>` +
         `<span class="muted">${esc(loc)}</span><br>` +
         `wall: ${fmtDur(n.wall_ns)} · active: ${fmtDur(n.active_ns)}<br>` +
         `self: ${fmtDur(n.observed_self_ns)} · susp: ${fmtDur(n.suspended_ns)}` +
         (n.unobserved_ns > 0 ? `<br>unobserved: ${fmtDur(n.unobserved_ns)}` : "") +
-        memLine;
+        memLine +
+        allocLine;
     }
-    els.tooltip.style.left = `${Math.min(window.innerWidth - 380, e.clientX + 14)}px`;
-    els.tooltip.style.top = `${Math.min(window.innerHeight - 140, e.clientY + 14)}px`;
     els.tooltip.classList.remove("hidden");
+    const { width, height } = els.tooltip.getBoundingClientRect();
+    const x = e.clientX + 14 + width <= window.innerWidth - 8 ? e.clientX + 14 : e.clientX - 14 - width;
+    const y = e.clientY + 14 + height <= window.innerHeight - 8 ? e.clientY + 14 : e.clientY - 14 - height;
+    els.tooltip.style.left = `${Math.max(8, x)}px`;
+    els.tooltip.style.top = `${Math.max(8, y)}px`;
   });
 
   els.canvas.addEventListener("mouseleave", () => {
@@ -8437,10 +8900,12 @@
         const mx = e.clientX - bounds.left;
         const viewSpan = Math.max(1, state.zoomEndNs - state.zoomStartNs);
         const curTs = state.zoomStartNs + clamp((mx - FLAME_PAD_X) / plotW, 0, 1) * viewSpan;
-        state.rangeSelect = {
-          startNs: Math.min(drag.rangeAnchorNs, curTs),
-          endNs: Math.max(drag.rangeAnchorNs, curTs),
-        };
+        const lo = Math.min(drag.rangeAnchorNs, curTs);
+        const hi = Math.max(drag.rangeAnchorNs, curTs);
+        // A nonempty selection covers whole allocation operations or bytes.
+        state.rangeSelect = isNonTimeFlameMetric(effectiveFlameMetric()) && hi > lo
+          ? { startNs: Math.floor(lo), endNs: Math.min(activeTotalDurNs(), Math.ceil(hi)) }
+          : { startNs: lo, endNs: hi };
         state.hoverX = mx;
         renderFlameOverlay();
       } else {
@@ -8461,7 +8926,7 @@
       const bounds = els.minimap.getBoundingClientRect();
       const plotW = Math.max(1, bounds.width - FLAME_PAD_X * 2);
       const total = activeTotalDurNs();
-      const minSpan = isMemoryFlameMetric(effectiveFlameMetric())
+      const minSpan = isNonTimeFlameMetric(effectiveFlameMetric())
         ? Math.min(total, 1)
         : Math.min(total, 1_000);
       const mx = e.clientX - bounds.left;

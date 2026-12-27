@@ -310,10 +310,12 @@
                 <button id="btn-mode-timeline" class="seg-btn active" data-view-mode="timeline">Timeline</button>
                 <button id="btn-mode-flame" class="seg-btn" data-view-mode="flame">Flame</button>
               </div>
-              <div id="flame-metric-group" class="segmented" title="Flame Graph metric: Time, Memory Growth, or Memory Released">
+              <div id="flame-metric-group" class="segmented" title="Flame Graph metric: Time, Memory Growth, Memory Released, Alloc Bytes, or Alloc Count">
                 <button id="btn-metric-time" class="seg-btn active" data-flame-metric="time">Time</button>
                 <button id="btn-metric-growth" class="seg-btn" data-flame-metric="mem_growth">Memory Growth</button>
                 <button id="btn-metric-released" class="seg-btn" data-flame-metric="mem_released">Memory Released</button>
+                <button id="btn-metric-alloc-bytes" class="seg-btn" data-flame-metric="alloc_bytes">Alloc Bytes</button>
+                <button id="btn-metric-alloc-count" class="seg-btn" data-flame-metric="alloc_count">Alloc Count</button>
               </div>
               <input id="flame-search" class="flame-search-input" type="search" placeholder="Highlight span, SQL, or HTTP... (/)" autocomplete="off">
               <span id="flame-search-info" class="search-info hidden"></span>
@@ -386,6 +388,11 @@
                   <th data-sort="self_memory_bytes" class="num" title="Signed self Zend memory delta (net minus direct children)">Self Mem</th>
                   <th data-sort="growth_memory_bytes" class="num" title="Sum of positive self memory deltas across calls of this symbol">Growth</th>
                   <th data-sort="released_memory_bytes" class="num" title="Sum of negative self memory deltas (memory released) across calls">Released</th>
+                  <th data-sort="alloc_bytes" class="num" title="Total ZendMM bytes allocated inside this symbol and its callees (inclusive, Fiber-aware)">Alloc</th>
+                  <th data-sort="self_alloc_bytes" class="num" title="ZendMM bytes allocated directly inside this symbol (excluding direct children)">Self Alloc</th>
+                  <th data-sort="alloc_count" class="num" title="Total ZendMM allocation operations inside this symbol and its callees">Allocs</th>
+                  <th data-sort="self_alloc_count" class="num" title="ZendMM allocations excluding observed callees">Self Allocs</th>
+                  <th data-sort="freed_bytes" class="num" title="Derived freed bytes inside this symbol (alloc_bytes - net_memory_bytes when net <= alloc)">Freed</th>
                 </tr>
               </thead>
               <tbody id="hotspots-body"></tbody>

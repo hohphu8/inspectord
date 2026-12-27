@@ -681,6 +681,16 @@ input[type="search"]:focus {
   color: #6ee7b7;
 }
 
+.seg-btn.active.seg-alloc-bytes {
+  background: rgba(192, 38, 211, 0.24);
+  color: #f0abfc;
+}
+
+.seg-btn.active.seg-alloc-count {
+  background: rgba(99, 102, 241, 0.26);
+  color: #c7d2fe;
+}
+
 .seg-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
@@ -909,6 +919,16 @@ input[type="search"]:focus {
   font-weight: 700;
 }
 
+.mem-alloc {
+  color: #e879f9;
+  font-weight: 700;
+}
+
+.mem-count {
+  color: #a5b4fc;
+  font-weight: 700;
+}
+
 .inspector-sql-box {
   margin-top: 7px;
   padding: 7px 10px;
@@ -935,7 +955,9 @@ input[type="search"]:focus {
   font-family: var(--mono);
   font-size: 12.5px;
   line-height: 1.5;
-  max-width: 480px;
+  width: max-content;
+  max-width: min(480px, calc(100vw - 16px));
+  overflow-wrap: anywhere;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
 }
 

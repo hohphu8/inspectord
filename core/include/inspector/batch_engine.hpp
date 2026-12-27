@@ -48,6 +48,7 @@ struct BudgetReport {
     uint32_t passed = 0;
     uint32_t failed = 0;
     uint32_t inconclusive = 0;
+    bool endpoint_mismatch = false;
     std::vector<RouteBudgetOutcome> routes;
 
     [[nodiscard]] AssertionStatus overall_status() const noexcept {
@@ -63,6 +64,9 @@ struct BudgetReport {
     [[nodiscard]] int exit_code(bool allow_inconclusive = false) const noexcept {
         if (failed > 0) {
             return 1;
+        }
+        if (endpoint_mismatch) {
+            return 2;
         }
         if (inconclusive > 0) {
             return allow_inconclusive ? 0 : 2;

@@ -159,7 +159,7 @@ try {
     echo 'md_has_endpoints=' . (str_contains($out3, '(`CLI ' . $appScript . '`)') ? 'yes' : 'no') . "\n";
 
     // 4. Endpoint mismatch guard: comparing app.php vs empty.php returns INCONCLUSIVE (exit 2)
-    //    unless --allow-endpoint-mismatch is passed.
+    //    even with --allow-inconclusive; only --allow-endpoint-mismatch overrides it.
     [$rcMis, $outMis, $errMis] = $runCli([
         $baseTrace,
         '--compare', $emptyTrace,
@@ -168,6 +168,14 @@ try {
     ]);
     echo "mismatch_rc=$rcMis\n";
     echo 'mismatch_has_endpoints=' . (str_contains($outMis, '(`CLI ' . $appScript . '`)') && str_contains($outMis, '(`CLI ' . $emptyScript . '`)') ? 'yes' : 'no') . "\n";
+
+    [$rcMisIncon, $outMisIncon, $errMisIncon] = $runCli([
+        $baseTrace,
+        '--compare', $emptyTrace,
+        '--assert', 'queries.delta <= 0',
+        '--allow-inconclusive',
+    ]);
+    echo "mismatch_allow_incon_rc=$rcMisIncon\n";
 
     [$rcOv, $outOv, $errOv] = $runCli([
         $baseTrace,
@@ -234,6 +242,7 @@ md_has_fail=yes
 md_has_endpoints=yes
 mismatch_rc=2
 mismatch_has_endpoints=yes
+mismatch_allow_incon_rc=2
 mismatch_override_rc=0
 incon_rc=2
 incon_has_tag=yes

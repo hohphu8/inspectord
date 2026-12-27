@@ -1814,6 +1814,7 @@ AssertionReport evaluate_assertions_compare(const TraceData& base_trace,
         report.base_endpoint != report.target_endpoint;
 
     if (endpoint_mismatch) {
+        report.endpoint_mismatch = true;
         const std::string mismatch_reason =
             "endpoint mismatch: base '" + report.base_endpoint + "' vs target '" +
             report.target_endpoint + "' (pass --allow-endpoint-mismatch to override)";

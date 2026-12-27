@@ -1422,6 +1422,7 @@ AssertionReport evaluate_batch_compare(const std::vector<LoadedTrace>& base_trac
 
     if (!effective_allow_mismatch && !base_eps.empty() && !target_eps.empty() &&
         base_eps != target_eps) {
+        rep.endpoint_mismatch = true;
         const std::string mismatch_reason =
             "endpoint mismatch: base '" + rep.base_endpoint + "' vs target '" +
             rep.target_endpoint + "' (pass --allow-endpoint-mismatch to override)";
@@ -1465,6 +1466,9 @@ BudgetReport evaluate_budget_impl(bool is_compare,
         out.passed += rbo.report.passed;
         out.failed += rbo.report.failed;
         out.inconclusive += rbo.report.inconclusive;
+        if (rbo.report.endpoint_mismatch) {
+            out.endpoint_mismatch = true;
+        }
         out.routes.push_back(std::move(rbo));
     };
 

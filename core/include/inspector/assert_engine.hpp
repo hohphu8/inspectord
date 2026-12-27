@@ -75,6 +75,7 @@ struct AssertionReport {
     uint32_t passed = 0;
     uint32_t failed = 0;
     uint32_t inconclusive = 0;
+    bool endpoint_mismatch = false;
     std::vector<AssertionOutcome> results;
 
     [[nodiscard]] AssertionStatus overall_status() const noexcept {
@@ -87,10 +88,14 @@ struct AssertionReport {
         return AssertionStatus::Pass;
     }
 
-    // Exit codes: 0 = PASS, 1 = FAIL, 2 = INCONCLUSIVE (or 0 if allow_inconclusive).
+    // Exit codes: 0 = PASS, 1 = FAIL, 2 = INCONCLUSIVE (or 0 if allow_inconclusive,
+    // except endpoint_mismatch which always exits 2 unless --allow-endpoint-mismatch is set).
     [[nodiscard]] int exit_code(bool allow_inconclusive = false) const noexcept {
         if (failed > 0) {
             return 1;
+        }
+        if (endpoint_mismatch) {
+            return 2;
         }
         if (inconclusive > 0) {
             return allow_inconclusive ? 0 : 2;

@@ -5643,7 +5643,9 @@ routes:
             empty_tr.diagnosis, cmp_mis, {rule("queries.delta <= 0")},
             "g.itrace", "empty.itrace", false);
         CHECK(mis_rep.inconclusive == 1 && mis_rep.passed == 0 && mis_rep.failed == 0);
+        CHECK(mis_rep.endpoint_mismatch);
         CHECK(mis_rep.exit_code(false) == 2);
+        CHECK(mis_rep.exit_code(true) == 2);  // --allow-inconclusive does NOT bypass endpoint mismatch
         CHECK(mis_rep.base_endpoint == "CLI /tmp/g.php");
         CHECK(mis_rep.target_endpoint == "CLI /tmp/empty.php");
         const std::string mis_md = format_assertion_report_markdown(mis_rep);
@@ -5655,7 +5657,8 @@ routes:
             g_tr.trace, g_tr.analysis, empty_tr.trace, empty_tr.analysis,
             empty_tr.diagnosis, cmp_mis, {rule("queries.delta <= 0")},
             "g.itrace", "empty.itrace", true);
-        CHECK(ov_rep.passed == 1 && ov_rep.inconclusive == 0 && ov_rep.results[0].actual == -21.0);
+        CHECK(ov_rep.passed == 1 && ov_rep.inconclusive == 0 && !ov_rep.endpoint_mismatch &&
+              ov_rep.results[0].actual == -21.0);
 
         // Same endpoint with different query strings matches cleanly
         auto q1_tr = make_loaded("GET", "/api/posts?page=1", 1, 10'000'000, 8 * 1024 * 1024, 2);
@@ -5672,7 +5675,8 @@ routes:
         const AssertionReport meth_rep = evaluate_assertions_compare(
             q1_tr.trace, q1_tr.analysis, post_tr.trace, post_tr.analysis,
             post_tr.diagnosis, cmp_meth, {rule("queries.delta == 0")}, "get", "post", false);
-        CHECK(meth_rep.inconclusive == 1 && meth_rep.exit_code(false) == 2);
+        CHECK(meth_rep.inconclusive == 1 && meth_rep.endpoint_mismatch &&
+              meth_rep.exit_code(false) == 2 && meth_rep.exit_code(true) == 2);
 
         // Batch compare endpoint mismatch -> INCONCLUSIVE unless overridden
         std::vector<LoadedTrace> b_posts = {
@@ -5686,11 +5690,29 @@ routes:
         BatchEvalOptions bopts;
         const AssertionReport bmis = evaluate_batch_compare(
             b_posts, t_login, {rule("queries.p50.delta <= 0")}, bopts, "base_dir", "target_dir");
-        CHECK(bmis.inconclusive == 1 && bmis.exit_code(false) == 2);
+        CHECK(bmis.inconclusive == 1 && bmis.endpoint_mismatch &&
+              bmis.exit_code(false) == 2 && bmis.exit_code(true) == 2);
+        // Budget config with defaults.allow_inconclusive: true still exits 2 on endpoint mismatch
+        {
+            BudgetConfig mcfg;
+            std::string merr;
+            CHECK(parse_budget_yaml(
+                "version: 1\ndefaults:\n  allow_inconclusive: true\n  compare:\n    - \"queries.p50.delta <= 0\"\n",
+                mcfg, merr));
+            const BudgetReport brep = evaluate_budget_compare(
+                mcfg, b_posts, t_login, {}, false, 0, "", "m.yml", "base_dir", "target_dir", false);
+            CHECK(brep.endpoint_mismatch);
+            CHECK(brep.exit_code(false) == 2);
+            CHECK(brep.exit_code(true) == 2);
+            const BudgetReport brep_ov = evaluate_budget_compare(
+                mcfg, b_posts, t_login, {}, false, 0, "", "m.yml", "base_dir", "target_dir", true);
+            CHECK(!brep_ov.endpoint_mismatch);
+            CHECK(brep_ov.exit_code(true) == 0);
+        }
         bopts.allow_endpoint_mismatch = true;
         const AssertionReport bmis_ok = evaluate_batch_compare(
             b_posts, t_login, {rule("queries.p50.delta <= 0")}, bopts, "base_dir", "target_dir");
-        CHECK(bmis_ok.passed == 1 && bmis_ok.exit_code(false) == 0);
+        CHECK(bmis_ok.passed == 1 && !bmis_ok.endpoint_mismatch && bmis_ok.exit_code(false) == 0);
 
         // 4. CK26.2 review regressions:
         //    - Wildcard URI allows different IDs with same method, rejects GET vs POST
@@ -5718,7 +5740,8 @@ routes:
             CHECK(w_same.passed == 1 && w_same.inconclusive == 0);
             const AssertionReport w_diff_m = evaluate_batch_compare(
                 get_ord, post_ord, {rule("queries.p50.delta <= 0")}, wopts, "b", "t");
-            CHECK(w_diff_m.inconclusive == 1 && w_diff_m.exit_code(false) == 2);
+            CHECK(w_diff_m.inconclusive == 1 && w_diff_m.endpoint_mismatch &&
+                  w_diff_m.exit_code(false) == 2 && w_diff_m.exit_code(true) == 2);
 
             // Duplicate YAML keys rejected
             BudgetConfig dup_cfg;

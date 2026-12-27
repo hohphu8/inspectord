@@ -219,6 +219,10 @@
     btnTrendsBack: document.getElementById("btn-trends-back"),
     trendsNotice: document.getElementById("trends-notice"),
     trendsKpiStrip: document.getElementById("trends-kpi-strip"),
+    trendsBudgetsSection: document.getElementById("trends-budgets-section"),
+    trendsBudgetsBadge: document.getElementById("trends-budgets-badge"),
+    trendsBudgetsMeta: document.getElementById("trends-budgets-meta"),
+    trendsBudgetsBody: document.getElementById("trends-budgets-body"),
     trendsChartWrap: document.getElementById("trends-chart-wrap"),
     trendsChart: document.getElementById("trends-chart"),
     trendsChartTooltip: document.getElementById("trends-chart-tooltip"),
@@ -6038,6 +6042,7 @@
       els.trendsSqlBadge.textContent = "0";
       els.trendsHttpBadge.textContent = "0";
       els.trendsRedisBadge.textContent = "0";
+      if (els.trendsBudgetsSection) els.trendsBudgetsSection.classList.add("hidden");
       els.trendsKpiStrip.innerHTML =
         `<div class="kpi"><div class="kpi-label">Status</div><div class="kpi-value muted">${state.trendsLoading ? "Loading..." : state.trendsError ? "Unavailable" : "No data"}</div></div>`;
       els.trendsEndpointsBody.innerHTML =
@@ -6070,6 +6075,58 @@
       `<div class="kpi"><div class="kpi-label">Avg Peak Mem</div><div class="kpi-value">${ov.total_requests ? fmtMem(ov.avg_memory_bytes) : "—"}</div><div class="kpi-delta neutral">max ${ov.total_requests ? fmtMem(ov.max_memory_bytes) : "—"}</div></div>`,
     ].join("");
 
+    // Route Budgets summary section (CK26.3)
+    const budgets = data.budgets || null;
+    if (els.trendsBudgetsSection) {
+      if (budgets && budgets.configured) {
+        els.trendsBudgetsSection.classList.remove("hidden");
+        const st = budgets.status || "inconclusive";
+        const stCls = st === "pass" ? "badge-ok" : st === "fail" ? "badge-err" : "badge-warn";
+        const stTxt = st === "pass" ? "PASS" : st === "fail" ? "FAIL" : "INCONCLUSIVE";
+        els.trendsBudgetsBadge.className = `badge ${stCls}`;
+        els.trendsBudgetsBadge.textContent = stTxt;
+        const bs = budgets.summary || {};
+        const cfgBase = budgets.config_path ? budgets.config_path.split("/").pop() : ".inspector.yml";
+        els.trendsBudgetsMeta.textContent =
+          `${cfgBase} · ${bs.passed || 0} passed, ${bs.failed || 0} failed` +
+          ((bs.inconclusive || 0) > 0 ? `, ${bs.inconclusive} inconclusive` : "");
+
+        const routes = budgets.routes || [];
+        if (routes.length === 0) {
+          els.trendsBudgetsBody.innerHTML =
+            '<tr><td colspan="4" class="muted">No route budgets matched this filter.</td></tr>';
+        } else {
+          els.trendsBudgetsBody.innerHTML = routes
+            .map((rb) => {
+              const rSt = rb.status || "inconclusive";
+              const rCls = rSt === "pass" ? "badge-ok" : rSt === "fail" ? "badge-err" : "badge-warn";
+              const rTxt = rSt === "pass" ? "PASS" : rSt === "fail" ? "FAIL" : "INCON";
+              const sampleText = rb.warmup > 0
+                ? `${rb.target_samples}/${rb.target_total} (-${rb.warmup}w)`
+                : `${rb.target_samples}`;
+              const rulesHtml = (rb.results || [])
+                .map((r) => {
+                  const chipCls =
+                    r.status === "pass" ? "budget-rule-pass" : r.status === "fail" ? "budget-rule-fail" : "budget-rule-incon";
+                  const note = r.reason ? ` (${r.reason})` : "";
+                  return `<span class="budget-rule-chip ${chipCls}" title="${esc(r.metric + ": " + r.actual_display + " " + r.operator + " " + r.threshold_display + note)}">${esc(r.label)}: <strong>${esc(r.actual_display)}</strong> ${esc(r.operator)} ${esc(r.threshold_display)}${r.reason && r.status !== "pass" ? ` · ${esc(r.reason)}` : ""}</span>`;
+                })
+                .join(" ");
+              return `
+                <tr>
+                  <td class="trends-ep-cell" title="${esc(rb.route)}">${esc(rb.route)}</td>
+                  <td><span class="badge ${rCls}">${rTxt}</span></td>
+                  <td class="num">${esc(sampleText)}</td>
+                  <td class="budget-rule-list">${rulesHtml || '<span class="muted">—</span>'}</td>
+                </tr>`;
+            })
+            .join("");
+        }
+      } else {
+        els.trendsBudgetsSection.classList.add("hidden");
+      }
+    }
+
     // Endpoints table
     const eps = data.endpoints || [];
     els.trendsEpCount.textContent = String(eps.length);
@@ -6088,10 +6145,25 @@
             e.n_plus_one_requests > 0
               ? `<span class="badge badge-err">${e.n_plus_one_requests}</span>`
               : '<span class="muted">0</span>';
+          let budgetBadge = "";
+          if (e.budget) {
+            const b = e.budget;
+            const bCls = b.status === "pass" ? "badge-ok" : b.status === "fail" ? "badge-err" : "badge-warn";
+            const bTxt =
+              b.status === "pass"
+                ? "PASS"
+                : b.status === "fail"
+                  ? `FAIL ${b.failed}`
+                  : "INCON";
+            const bTip = (b.results || [])
+              .map((r) => `[${r.status.toUpperCase()}] ${r.label}: ${r.actual_display} ${r.operator} ${r.threshold_display}${r.reason ? " (" + r.reason + ")" : ""}`)
+              .join("\n");
+            budgetBadge = ` <span class="badge ${bCls} budget-pill" title="${esc(bTip || b.route)}">${bTxt}</span>`;
+          }
           const canCmp = e.slowest_trace_id > 0 && e.last_trace_id > 0 && e.slowest_trace_id !== e.last_trace_id;
           return `
             <tr class="clickable-row${isActive ? " trends-row-active" : ""}" data-trends-ep="${esc(e.endpoint)}" title="Click to filter Trends to ${esc(e.endpoint)}">
-              <td class="trends-ep-cell" title="${esc(e.endpoint)}">${esc(e.endpoint)}</td>
+              <td class="trends-ep-cell" title="${esc(e.endpoint)}">${esc(e.endpoint)}${budgetBadge}</td>
               <td class="num"><strong>${e.request_count}</strong></td>
               <td class="num">${fmtDur(e.p50_ns)}</td>
               <td class="num"><strong>${fmtDur(e.p95_ns)}</strong></td>

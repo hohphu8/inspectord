@@ -53,7 +53,7 @@ foreach ($files as $f) {
 string(2) "42"
 int(1)
 bool(true)
-int(8)
+int(9)
 int(0)
 int(2)
 int(6)

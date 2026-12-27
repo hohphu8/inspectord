@@ -2477,7 +2477,7 @@ void test_diagnosis_engine_ck18_1() {
 
     // 1. Rule registry integrity
     const auto& rules = registered_diagnosis_rules();
-    CHECK(rules.size() == 24);
+    CHECK(rules.size() == 26);
     for (size_t i = 0; i < rules.size(); ++i) {
         CHECK(!rules[i].rule_id.empty());
         CHECK(!rules[i].name.empty());
@@ -5951,6 +5951,321 @@ void test_alloc_tracking_side_buffer_and_runtime() {
     }
 }
 
+void test_alloc_v9_codec_analyzer_diagnosis_compare_and_assertions() {
+    using namespace inspector;
+    // 1. .itrace v9 roundtrip with >8 GiB AllocSample + corruption rejection + v8 backward compat
+    {
+        SymbolTable syms;
+        CHECK(syms.reserve());
+        const uint32_t s_parent = syms.intern(0x1, "", "parentFn", "/app/a.php", 10, 0);
+        const uint32_t s_child = syms.intern(0x2, "", "childFn", "/app/a.php", 20, 0);
+
+        std::vector<Event> evs = {
+            Event{0, 0, 0, EventType::RequestBegin, 0},
+            Event{1000, s_parent, 0, EventType::FuncBegin, 0},
+            Event{2000, s_child, 1, EventType::FuncBegin, 0},
+            Event{3000, s_child, 1, EventType::FuncEnd, 0},
+            Event{4000, s_parent, 0, EventType::FuncEnd, 0},
+            Event{5000, 0, 0, EventType::RequestEnd, 0},
+        };
+        constexpr int64_t kM = 1024LL * 1024LL;
+        // child allocates 4 MiB and returns it (net +4 MiB); parent frees it (net 0, freed 4 MiB)
+        std::vector<int64_t> mems = {
+            1 * kM, 1 * kM, 1 * kM, 5 * kM, 1 * kM, 1 * kM,
+        };
+        constexpr uint64_t kHugeBase = 9ULL * 1024ULL * 1024ULL * 1024ULL;
+        std::vector<AllocSample> allocs = {
+            AllocSample{kHugeBase, 100},
+            AllocSample{kHugeBase + 1024, 102},
+            AllocSample{kHugeBase + 1024, 102},
+            AllocSample{kHugeBase + 1024 + 4ULL * static_cast<uint64_t>(kM), 152},
+            AllocSample{kHugeBase + 1024 + 4ULL * static_cast<uint64_t>(kM), 152},
+            AllocSample{kHugeBase + 1024 + 4ULL * static_cast<uint64_t>(kM), 152},
+        };
+
+        TraceHeader hdr{};
+        hdr.mode = 0;
+        hdr.pid = 777;
+        hdr.wall_start_ns = 1'700'000'000'000'000'000ULL;
+        hdr.duration_ns = 5000;
+        hdr.peak_memory_bytes = 8ULL * static_cast<uint64_t>(kM);
+
+        // Mismatched alloc_samples size must fail serialization
+        std::vector<uint8_t> bad_out;
+        CHECK(!serialize_trace(hdr, "GET", "/alloc", syms, evs, bad_out, {}, {}, mems, {}, {}, 0,
+                               nullptr, std::span<const AllocSample>(allocs.data(), 2)));
+
+        std::vector<uint8_t> encoded;
+        CHECK(serialize_trace(hdr, "GET", "/alloc", syms, evs, encoded, {}, {}, mems, {}, {}, 0,
+                              nullptr, allocs));
+
+        TraceData dec;
+        CHECK(deserialize_trace(encoded, dec));
+        CHECK(dec.header.version == kTraceFormatVersion);
+        CHECK((dec.header.flags & static_cast<uint8_t>(TraceFlags::HasAlloc)) != 0);
+        CHECK(dec.alloc_samples.size() == evs.size());
+        CHECK(dec.alloc_samples[0].alloc_bytes == kHugeBase);
+        CHECK(dec.alloc_samples[3].alloc_count == 152);
+
+        // Truncated alloc section & trailing garbage rejected
+        TraceData tmp;
+        CHECK(!deserialize_trace(std::span<const uint8_t>(encoded.data(), encoded.size() - 4), tmp));
+        auto extra = encoded;
+        extra.push_back(0xAA);
+        CHECK(!deserialize_trace(extra, tmp));
+
+        // Legacy v8 trace with stray bit 7 set in flags must decode cleanly with has_alloc=false
+        std::vector<uint8_t> no_alloc_raw;
+        CHECK(serialize_trace(hdr, "GET", "/v8", syms, evs, no_alloc_raw, {}, {}, mems));
+        no_alloc_raw[8] = static_cast<uint8_t>(kTraceFormatVersionV8 & 0xFF);
+        no_alloc_raw[9] = static_cast<uint8_t>((kTraceFormatVersionV8 >> 8) & 0xFF);
+        no_alloc_raw[11] |= static_cast<uint8_t>(TraceFlags::HasAlloc);
+        TraceData legacy_v8;
+        CHECK(deserialize_trace(no_alloc_raw, legacy_v8));
+        CHECK(legacy_v8.alloc_samples.empty());
+        const AnalysisResult legacy_an = analyze_trace(legacy_v8);
+        CHECK(!legacy_an.has_alloc);
+        CHECK(!legacy_an.has_total_alloc);
+
+        // Verify analyzer exact parent/child alloc + freed attribution
+        const AnalysisResult an = analyze_trace(dec);
+        CHECK(an.has_memory && an.has_total_net_memory);
+        CHECK(an.has_alloc && an.has_total_alloc);
+        CHECK(an.total_alloc_bytes == 1024 + 4ULL * static_cast<uint64_t>(kM));
+        CHECK(an.total_alloc_count == 52);
+        CHECK(an.total_freed_bytes == an.total_alloc_bytes);  // net == 0 -> all freed!
+        CHECK(an.nodes.size() == 2);
+        const auto& pn = an.nodes[0];  // parentFn
+        const auto& cn = an.nodes[1];  // childFn
+        CHECK(cn.alloc_bytes == 4ULL * static_cast<uint64_t>(kM));
+        CHECK(cn.self_alloc_bytes == 4ULL * static_cast<uint64_t>(kM));
+        CHECK(cn.alloc_count == 50 && cn.self_alloc_count == 50);
+        CHECK(cn.net_memory_bytes == 4 * kM);
+        CHECK(cn.freed_bytes == 0 && cn.self_freed_bytes == 0);
+        CHECK(pn.alloc_bytes == 4ULL * static_cast<uint64_t>(kM));
+        CHECK(pn.self_alloc_bytes == 0);
+        CHECK(pn.net_memory_bytes == 0 && pn.self_memory_bytes == -4 * kM);
+        CHECK(pn.freed_bytes == 4ULL * static_cast<uint64_t>(kM));
+        CHECK(pn.self_freed_bytes == 4ULL * static_cast<uint64_t>(kM));
+    }
+
+    // 2. Fiber isolation + recursion (no double counting) + transient churn diagnosis + Compare + Assertions
+    {
+        constexpr int64_t kM = 1024LL * 1024LL;
+        auto make_trace = [&](uint64_t churn_mib, uint64_t alloc_cnt, bool with_alloc,
+                              bool drop_req_end = false) -> TraceData {
+            TraceData tr;
+            tr.header.version = kTraceFormatVersion;
+            tr.header.mode = 0;
+            tr.header.duration_ns = 10'000'000;
+            tr.header.peak_memory_bytes = 8ULL * static_cast<uint64_t>(kM);
+            tr.method = "GET";
+            tr.uri = "/churn";
+            tr.symbols = {
+                Symbol{1, 10, 0, "churnFn", "/app/churn.php"},
+                Symbol{2, 20, 0, "fiberWork", "/app/churn.php"},
+            };
+            const uint64_t churn_b = churn_mib * static_cast<uint64_t>(kM);
+            tr.events = {
+                Event{0, 0, 0, EventType::RequestBegin, 0},
+                Event{1000, 1, 0, EventType::FuncBegin, 0},
+                Event{2000, 1, 0, EventType::FiberSwitch, 0},      // switch to fiber 1
+                Event{3000, 2, 0, EventType::FuncBegin, 0},
+                Event{4000, 2, 0, EventType::FuncEnd, 0},          // fiberWork allocs 2 MiB
+                Event{5000, 0, 1, EventType::FiberSwitch, 0},      // back to main fiber 0
+                Event{6000, 1, 1, EventType::FuncBegin, 0},        // recursive churnFn
+                Event{7000, 1, 1, EventType::FuncEnd, 0},          // recursive allocs 1 MiB
+                Event{8000, 1, 0, EventType::FuncEnd, 0},          // outer churnFn allocs churn_b
+                Event{9000, 0, 0, EventType::RequestEnd, 0},
+            };
+            // Net memory stays flat (0 delta) everywhere -> pure transient churn!
+            tr.memory_samples.assign(tr.events.size(), 2 * kM);
+            if (with_alloc) {
+                tr.header.flags |= static_cast<uint8_t>(TraceFlags::HasAlloc);
+                const uint64_t f_b = 2ULL * static_cast<uint64_t>(kM);
+                const uint64_t rec_b = 1ULL * static_cast<uint64_t>(kM);
+                tr.alloc_samples = {
+                    AllocSample{0, 0},
+                    AllocSample{0, 0},
+                    AllocSample{0, 0},
+                    AllocSample{0, 0},
+                    AllocSample{f_b, 10},
+                    AllocSample{f_b, 10},
+                    AllocSample{f_b, 10},
+                    AllocSample{f_b + rec_b, 20},
+                    AllocSample{f_b + rec_b + churn_b, 20 + alloc_cnt},
+                    AllocSample{f_b + rec_b + churn_b, 20 + alloc_cnt},
+                };
+            }
+            if (drop_req_end) {
+                tr.events.pop_back();
+                tr.memory_samples.pop_back();
+                if (!tr.alloc_samples.empty()) tr.alloc_samples.pop_back();
+                tr.header.flags |= static_cast<uint8_t>(TraceFlags::Truncated);
+                tr.header.dropped_events = 1;
+            }
+            tr.header.flags |= static_cast<uint8_t>(TraceFlags::HasMemory);
+            tr.header.symbol_count = static_cast<uint32_t>(tr.symbols.size());
+            tr.header.event_count = static_cast<uint32_t>(tr.events.size());
+            return tr;
+        };
+
+        const TraceData base_tr = make_trace(2, 500, true);
+        const TraceData heavy_tr = make_trace(40, 300'000, true);
+        const TraceData noalloc_tr = make_trace(40, 300'000, false);
+        const TraceData partial_tr = make_trace(40, 300'000, true, true);
+
+        const AnalysisResult base_an = analyze_trace(base_tr);
+        const AnalysisResult heavy_an = analyze_trace(heavy_tr);
+        const AnalysisResult noalloc_an = analyze_trace(noalloc_tr);
+        const AnalysisResult partial_an = analyze_trace(partial_tr);
+
+        // Fiber isolation: churnFn must NOT include fiberWork's 2 MiB, and must NOT double-count recursion
+        const FunctionSummary* hs_churn = nullptr;
+        const FunctionSummary* hs_fiber = nullptr;
+        for (const auto& h : heavy_an.hotspots) {
+            if (h.symbol_id == 1) hs_churn = &h;
+            if (h.symbol_id == 2) hs_fiber = &h;
+        }
+        CHECK(hs_churn != nullptr && hs_fiber != nullptr);
+        CHECK(hs_fiber->alloc_bytes == 2ULL * static_cast<uint64_t>(kM));
+        CHECK(hs_churn->alloc_bytes == 41ULL * static_cast<uint64_t>(kM));       // 40M + 1M rec (no double-count, no fiber 2M!)
+        CHECK(hs_churn->self_alloc_bytes == 41ULL * static_cast<uint64_t>(kM));  // outer 40M + inner 1M
+        CHECK(hs_churn->freed_bytes == 41ULL * static_cast<uint64_t>(kM));
+        CHECK(heavy_an.total_alloc_bytes == 43ULL * static_cast<uint64_t>(kM));
+        CHECK(heavy_an.total_freed_bytes == 43ULL * static_cast<uint64_t>(kM));
+        CHECK(partial_an.has_alloc && !partial_an.has_total_alloc);
+
+        // Diagnosis: transient churn with net=0 fires High-confidence mem.churn + mem.excessive_allocations!
+        const DiagnosisResult heavy_dg = diagnose_trace(heavy_tr, heavy_an);
+        bool saw_churn_high = false;
+        bool saw_excess_alloc = false;
+        for (const auto& d : heavy_dg.diagnostics) {
+            if (d.rule_id == "mem.churn" && d.confidence == DiagnosticConfidence::High) {
+                saw_churn_high = true;
+            }
+            if (d.rule_id == "mem.excessive_allocations" && d.confidence == DiagnosticConfidence::High) {
+                saw_excess_alloc = true;
+            }
+        }
+        CHECK(saw_churn_high);
+        CHECK(saw_excess_alloc);
+
+        // Compare: both alloc -> comparable; mixed alloc -> not comparable & insights Incomplete
+        const CompareResult cmp_ok = compare_traces(base_tr, base_an, heavy_tr, heavy_an);
+        CHECK(cmp_ok.alloc_comparable && cmp_ok.total_alloc_comparable);
+        CHECK(cmp_ok.delta_alloc_bytes == 38LL * kM);
+        CHECK(cmp_ok.delta_alloc_count == 299'500);
+        const CompareResult cmp_mix = compare_traces(noalloc_tr, noalloc_an, heavy_tr, heavy_an);
+        CHECK(!cmp_mix.alloc_comparable && !cmp_mix.total_alloc_comparable);
+        CHECK(cmp_mix.insights.new_count == 0);
+        CHECK(cmp_mix.insights.incomplete_count >= 2);
+        const CompareResult cmp_part = compare_traces(base_tr, base_an, partial_tr, partial_an);
+        CHECK(cmp_part.alloc_comparable && !cmp_part.total_alloc_comparable);
+
+        // Assertions (single, compare, disabled/partial INCONCLUSIVE, YAML shorthand)
+        auto parse_r = [](std::string_view expr) {
+            AssertionRule r;
+            std::string err;
+            CHECK(parse_assertion_rule(expr, r, err));
+            return r;
+        };
+        const AssertionReport rep_fail = evaluate_assertions_single(
+            heavy_tr, heavy_an, heavy_dg,
+            {parse_r("alloc_bytes <= 10MiB"), parse_r("alloc_count <= 1000"),
+             parse_r("freed_bytes >= 40MiB")},
+            "heavy.itrace");
+        CHECK(rep_fail.passed == 1 && rep_fail.failed == 2 && rep_fail.exit_code(false) == 1);
+
+        const AssertionReport rep_cmp = evaluate_assertions_compare(
+            base_tr, base_an, heavy_tr, heavy_an, heavy_dg, cmp_ok,
+            {parse_r("alloc_bytes.delta <= 5MiB"),
+             parse_r("alloc_bytes.regression_pct <= 10%, min_delta=1MiB"),
+             parse_r("alloc_count.delta <= 1000")},
+            "base", "heavy");
+        CHECK(rep_cmp.failed == 3 && rep_cmp.exit_code(false) == 1);
+
+        const DiagnosisResult noalloc_dg = diagnose_trace(noalloc_tr, noalloc_an);
+        const AssertionReport rep_inc1 = evaluate_assertions_single(
+            noalloc_tr, noalloc_an, noalloc_dg, {parse_r("alloc_bytes <= 10MiB")}, "noalloc");
+        CHECK(rep_inc1.inconclusive == 1 && rep_inc1.exit_code(false) == 2);
+
+        const DiagnosisResult partial_dg = diagnose_trace(partial_tr, partial_an);
+        const AssertionReport rep_inc2 = evaluate_assertions_single(
+            partial_tr, partial_an, partial_dg, {parse_r("alloc_bytes <= 10MiB")}, "partial");
+        CHECK(rep_inc2.inconclusive == 1 && rep_inc2.exit_code(false) == 2);
+
+        // A line-only edit cannot introduce a new allocation hotspot.
+        auto small = make_trace(2, 110'000, true);
+        auto moved = small;
+        ++moved.symbols.front().line;
+        const auto small_an = analyze_trace(small);
+        const auto moved_an = analyze_trace(moved);
+        const auto shifted = compare_traces(small, small_an, moved, moved_an);
+        CHECK(shifted.insights.unchanged_count == 1);
+        CHECK(shifted.insights.new_count == 0 && shifted.insights.fixed_count == 0);
+        moved.header.mode = static_cast<uint8_t>(Mode::Deep);
+        CHECK(compare_traces(small, small_an, moved, moved_an).insights.incomplete_count == 1);
+
+        // Matching churn names do not make different measurement methods comparable.
+        DiagnosisResult observed;
+        Diagnostic churn;
+        churn.category = DiagnosticCategory::Memory;
+        churn.rule_id = "mem.churn";
+        churn.group_key = "mem.churn:f@/app/a.php:1";
+        churn.impact_score = 32;
+        observed.diagnostics.push_back(churn);
+        auto measured = observed;
+        measured.diagnostics.front().impact_score = 41;
+        const auto mixed = compare_diagnoses(noalloc_tr, noalloc_an, observed,
+                                             heavy_tr, heavy_an, measured);
+        CHECK(mixed.incomplete_count == 1 && mixed.regressed_count == 0);
+
+        const auto many = make_trace(22, 510'000, true);
+        const auto many_diag = diagnose_trace(many, analyze_trace(many));
+        bool count_critical = false;
+        for (const auto& d : many_diag.diagnostics) {
+            if (d.rule_id == "mem.churn" && d.severity == DiagnosticSeverity::Critical) {
+                count_critical = true;
+            }
+        }
+        CHECK(count_critical);
+
+        // Five MiB retained still deserves a growth finding alongside churn.
+        auto retained = make_trace(22, 50, true);
+        retained.memory_samples[8] += 5 * kM;
+        retained.memory_samples[9] += 5 * kM;
+        auto observer = retained;
+        observer.alloc_samples.clear();
+        observer.header.flags &= ~static_cast<uint8_t>(TraceFlags::HasAlloc);
+        const auto both = compare_traces(observer, analyze_trace(observer),
+                                         retained, analyze_trace(retained));
+        CHECK(both.insights.fixed_count == 0 && both.insights.unchanged_count == 1);
+        CHECK(both.insights.incomplete_count == 1);
+
+        const auto more = evaluate_assertions_compare(
+            base_tr, base_an, heavy_tr, heavy_an, heavy_dg, cmp_ok,
+            {parse_r("freed_bytes.p99.delta == 38MiB"),
+             parse_r("alloc_count.p99 == 300020"),
+             parse_r("alloc_bytes.p50.regression_pct <= 0%, min_delta=40MiB"),
+             parse_r("alloc_count.regression_pct <= 0%, min_delta=300000"),
+             parse_r("freed_bytes.p95.regression_pct <= 0%, min_delta=1MiB")},
+            "base", "heavy");
+        CHECK(more.passed == 4 && more.failed == 1);
+
+        // YAML shorthands p95_alloc_bytes / max_alloc_bytes / max_alloc_count
+        BudgetConfig bcfg;
+        std::string berr;
+        CHECK(parse_budget_yaml(
+            "version: 1\nroutes:\n  \"GET /churn\":\n    p95_alloc_bytes: 10MiB\n    max_alloc_bytes: 20MiB\n    max_alloc_count: 10000\n",
+            bcfg, berr));
+        LoadedTrace l_heavy{"heavy.itrace", heavy_tr, heavy_an, heavy_dg};
+        const BudgetReport brep = evaluate_budget_single(
+            bcfg, {l_heavy}, {}, false, 0, "", "b.yml", "heavy");
+        CHECK(brep.failed == 3 && brep.exit_code(false) == 1);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -5983,6 +6298,7 @@ int main() {
     test_ck26_assertion_engine();
     test_ck26_2_batch_and_budgets();
     test_alloc_tracking_side_buffer_and_runtime();
+    test_alloc_v9_codec_analyzer_diagnosis_compare_and_assertions();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }

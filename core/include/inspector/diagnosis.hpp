@@ -157,6 +157,16 @@ struct DiagnosisConfig {
     int64_t mem_churn_warn_bytes = 8LL * 1024 * 1024;               // 8 MiB
     int64_t mem_churn_critical_bytes = 64LL * 1024 * 1024;          // 64 MiB
 
+    // Allocator-level thresholds (CK27 ZendMM custom handlers)
+    uint64_t mem_request_alloc_warn_bytes = 32ULL * 1024 * 1024;      // 32 MiB
+    uint64_t mem_request_alloc_critical_bytes = 128ULL * 1024 * 1024; // 128 MiB
+    uint64_t mem_request_alloc_count_warn = 250'000ULL;
+    uint64_t mem_request_alloc_count_critical = 1'000'000ULL;
+    uint64_t mem_alloc_hotspot_warn_bytes = 8ULL * 1024 * 1024;       // 8 MiB
+    uint64_t mem_alloc_hotspot_critical_bytes = 64ULL * 1024 * 1024;  // 64 MiB
+    uint64_t mem_alloc_hotspot_count_warn = 100'000ULL;
+    uint64_t mem_alloc_hotspot_count_critical = 500'000ULL;
+
     // Redis thresholds (CK21)
     uint64_t redis_repeated_min_count = 3;
     uint64_t redis_repeated_critical_count = 15;

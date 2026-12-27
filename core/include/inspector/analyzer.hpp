@@ -30,6 +30,14 @@ struct CallNode {
     int64_t start_active_mem = 0;
     int64_t net_memory_bytes = 0;
     int64_t self_memory_bytes = 0;
+    uint64_t start_active_alloc_bytes = 0;
+    uint64_t start_active_alloc_count = 0;
+    uint64_t alloc_bytes = 0;
+    uint64_t self_alloc_bytes = 0;
+    uint64_t alloc_count = 0;
+    uint64_t self_alloc_count = 0;
+    uint64_t freed_bytes = 0;
+    uint64_t self_freed_bytes = 0;
     std::vector<uint32_t> children;
 };
 
@@ -50,6 +58,14 @@ struct FunctionSummary {
     int64_t self_memory_bytes = 0;
     int64_t max_net_memory_bytes = 0;
     int64_t min_net_memory_bytes = 0;
+    bool has_alloc = false;
+    uint64_t alloc_bytes = 0;
+    uint64_t self_alloc_bytes = 0;
+    uint64_t alloc_count = 0;
+    uint64_t self_alloc_count = 0;
+    uint64_t freed_bytes = 0;
+    uint64_t self_freed_bytes = 0;
+    uint64_t max_alloc_bytes = 0;
     bool incomplete = false;
 };
 
@@ -62,6 +78,8 @@ struct AnalysisResult {
     bool redis_truncated = false;
     bool has_memory = false;
     bool has_total_net_memory = false;
+    bool has_alloc = false;
+    bool has_total_alloc = false;
     uint32_t unclosed_frames = 0;
     uint32_t mismatched_ends = 0;
     uint32_t fiber_switches = 0;
@@ -69,6 +87,9 @@ struct AnalysisResult {
     uint64_t last_observed_ns = 0;
     uint64_t unobserved_tail_ns = 0;
     int64_t total_net_memory_bytes = 0;
+    uint64_t total_alloc_bytes = 0;
+    uint64_t total_alloc_count = 0;
+    uint64_t total_freed_bytes = 0;
     std::vector<CallNode> nodes;
     std::vector<uint32_t> root_nodes;
     std::vector<FunctionSummary> hotspots;

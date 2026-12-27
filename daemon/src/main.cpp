@@ -393,7 +393,7 @@ int main(int argc, char** argv) {
             summary.id = trace_id;
             summary.pid = trace.header.pid;
             summary.mode = trace.header.mode;
-            summary.flags = trace.header.flags;
+            summary.flags = inspectord::summary_flags(trace.header.flags, analysis);
             summary.method = trace.method;
             summary.uri = trace.uri;
             summary.endpoint = inspectord::normalize_trace_endpoint(trace.method, trace.uri);

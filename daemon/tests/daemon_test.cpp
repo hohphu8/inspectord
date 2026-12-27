@@ -3344,6 +3344,140 @@ routes:
     remove_db_files(db_path);
 }
 
+void test_alloc_v9_api_chrome_trace_compare_and_budgets() {
+    const std::string db_path =
+        "/tmp/inspectord_ck272_alloc_" + std::to_string(::getpid()) + ".db";
+    remove_db_files(db_path);
+
+    inspectord::Storage storage;
+    CHECK(storage.open(db_path));
+
+    auto build_raw = [](std::string_view uri, uint64_t alloc_mib, uint64_t alloc_cnt,
+                        bool with_alloc, bool legacy_v8_bit7 = false) -> std::vector<uint8_t> {
+        inspector::SymbolTable syms;
+        CHECK(syms.reserve());
+        const uint32_t s = syms.intern(0x10, "", "workFn", "/app/w.php", 5, 0);
+        std::vector<inspector::Event> evs = {
+            inspector::Event{0, 0, 0, inspector::EventType::RequestBegin, 0},
+            inspector::Event{1000, s, 0, inspector::EventType::FuncBegin, 0},
+            inspector::Event{5000, s, 0, inspector::EventType::FuncEnd, 0},
+            inspector::Event{6000, 0, 0, inspector::EventType::RequestEnd, 0},
+        };
+        constexpr int64_t kM = 1024LL * 1024LL;
+        std::vector<int64_t> mems = {kM, kM, kM, kM};
+        std::vector<inspector::AllocSample> allocs;
+        if (with_alloc) {
+            allocs = {
+                inspector::AllocSample{0, 0},
+                inspector::AllocSample{0, 0},
+                inspector::AllocSample{alloc_mib * static_cast<uint64_t>(kM), alloc_cnt},
+                inspector::AllocSample{alloc_mib * static_cast<uint64_t>(kM), alloc_cnt},
+            };
+        }
+        inspector::TraceHeader hdr{};
+        hdr.mode = 0;
+        hdr.pid = 42;
+        hdr.wall_start_ns = 1'700'000'000'000'000'000ULL;
+        hdr.duration_ns = 6000;
+        hdr.peak_memory_bytes = 4ULL * static_cast<uint64_t>(kM);
+        std::vector<uint8_t> raw;
+        CHECK(inspector::serialize_trace(hdr, "GET", uri, syms, evs, raw, {}, {}, mems, {}, {}, 0,
+                                         nullptr, allocs));
+        if (legacy_v8_bit7) {
+            raw[8] = static_cast<uint8_t>(inspector::kTraceFormatVersionV8 & 0xFF);
+            raw[9] = static_cast<uint8_t>((inspector::kTraceFormatVersionV8 >> 8) & 0xFF);
+            raw[11] |= static_cast<uint8_t>(inspector::TraceFlags::HasAlloc);
+        }
+        return raw;
+    };
+
+    const auto raw_base = build_raw("/api/alloc", 2, 100, true);
+    const auto raw_heavy = build_raw("/api/alloc", 12, 5000, true);
+    const auto raw_v8 = build_raw("/api/legacy", 0, 0, false, true);
+
+    inspector::TraceData t_base, t_heavy, t_v8;
+    CHECK(inspector::deserialize_trace(raw_base, t_base));
+    CHECK(inspector::deserialize_trace(raw_heavy, t_heavy));
+    CHECK(inspector::deserialize_trace(raw_v8, t_v8));
+    const int64_t id_base = storage.insert_trace(t_base, inspector::analyze_trace(t_base), raw_base);
+    const int64_t id_heavy =
+        storage.insert_trace(t_heavy, inspector::analyze_trace(t_heavy), raw_heavy);
+    const int64_t id_v8 = storage.insert_trace(t_v8, inspector::analyze_trace(t_v8), raw_v8);
+    CHECK(id_base > 0 && id_heavy > 0 && id_v8 > 0);
+
+    inspector::BudgetConfig cfg;
+    std::string cfg_err;
+    CHECK(inspector::parse_budget_yaml(
+        "version: 1\nroutes:\n  \"GET /api/alloc\":\n    max_alloc_bytes: 8MiB\n    max_alloc_count: 1000\n",
+        cfg, cfg_err));
+
+    inspectord::HttpServer http;
+    std::atomic<bool> stop_flag{false};
+    CHECK(http.start("127.0.0.1", 0, db_path, ""));
+    http.set_budget_config("alloc.yml", cfg);
+    const uint16_t port = http.bound_port();
+    std::thread http_thread([&]() { http.run(stop_flag); });
+
+    // 1. /api/traces normalizes has_alloc (legacy v8 bit 7 -> false!)
+    const std::string list_resp = http_request_local(
+        port, "GET /api/traces?limit=10 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(list_resp.find("200 OK") != std::string::npos);
+    CHECK(list_resp.find("\"has_alloc\":true") != std::string::npos);
+    CHECK(list_resp.find("\"has_alloc\":false") != std::string::npos);
+
+    // 2. /api/traces/{id} exposes alloc totals + hotspot/node fields, and null on legacy v8
+    const std::string det_heavy = http_request_local(
+        port, "GET /api/traces/" + std::to_string(id_heavy) + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(det_heavy.find("\"has_alloc\":true") != std::string::npos);
+    CHECK(det_heavy.find("\"has_total_alloc\":true") != std::string::npos);
+    CHECK(det_heavy.find("\"total_alloc_bytes\":12582912") != std::string::npos);
+    CHECK(det_heavy.find("\"total_alloc_count\":5000") != std::string::npos);
+    CHECK(det_heavy.find("\"total_freed_bytes\":12582912") != std::string::npos);
+    CHECK(det_heavy.find("\"self_alloc_bytes\":12582912") != std::string::npos);
+
+    const std::string det_v8 = http_request_local(
+        port, "GET /api/traces/" + std::to_string(id_v8) + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(det_v8.find("\"has_alloc\":false") != std::string::npos);
+    CHECK(det_v8.find("\"total_alloc_bytes\":null") != std::string::npos);
+    CHECK(det_v8.find("\"self_alloc_bytes\":null") != std::string::npos);
+
+    // 3. Chrome Trace includes alloc_b / self_alloc_b / alloc_cnt
+    const std::string ct_resp = http_request_local(
+        port, "GET /api/traces/" + std::to_string(id_heavy) +
+                  "/chrome-trace HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(ct_resp.find("\"alloc_b\":12582912") != std::string::npos);
+    CHECK(ct_resp.find("\"self_alloc_b\":12582912") != std::string::npos);
+    CHECK(ct_resp.find("\"alloc_cnt\":5000") != std::string::npos);
+
+    // 4. /api/compare returns exact alloc deltas on alloc pair, null on mixed pair
+    const std::string cmp_ok = http_request_local(
+        port, "GET /api/compare?base=" + std::to_string(id_base) + "&target=" +
+                  std::to_string(id_heavy) + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp_ok.find("\"alloc_comparable\":true") != std::string::npos);
+    CHECK(cmp_ok.find("\"total_alloc_comparable\":true") != std::string::npos);
+    CHECK(cmp_ok.find("\"alloc_bytes\":10485760") != std::string::npos);
+    CHECK(cmp_ok.find("\"alloc_count\":4900") != std::string::npos);
+    CHECK(cmp_ok.find("\"delta_self_alloc_bytes\":10485760") != std::string::npos);
+
+    const std::string cmp_mix = http_request_local(
+        port, "GET /api/compare?base=" + std::to_string(id_v8) + "&target=" +
+                  std::to_string(id_heavy) + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp_mix.find("\"alloc_comparable\":false") != std::string::npos);
+    CHECK(cmp_mix.find("\"alloc_bytes\":null") != std::string::npos);
+
+    // 5. /api/budgets evaluates live max_alloc_bytes / max_alloc_count from v9 BLOBs -> fail
+    const std::string bud = http_request_local(
+        port, "GET /api/budgets?window=all HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(bud.find("\"route\":\"GET /api/alloc\",\"status\":\"fail\"") != std::string::npos);
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    http.wakeup();
+    http_thread.join();
+    http.stop();
+    storage.close();
+    remove_db_files(db_path);
+}
+
 }  // namespace
 
 int main() {
@@ -3368,6 +3502,7 @@ int main() {
     test_trends_v8_migration_percentiles_and_api();
     test_distributed_tracing_v10_and_api();
     test_daemon_route_budgets_ck26_3();
+    test_alloc_v9_api_chrome_trace_compare_and_budgets();
     std::puts("inspectord_test: all tests passed");
     return 0;
 }

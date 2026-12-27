@@ -15,6 +15,15 @@ struct sqlite3;
 
 namespace inspectord {
 
+// SQLite and SSE must agree even when older trace versions set reserved bits.
+inline uint8_t summary_flags(uint8_t flags, const inspector::AnalysisResult& analysis) noexcept {
+    constexpr auto memory = static_cast<uint8_t>(inspector::TraceFlags::HasMemory);
+    constexpr auto alloc = static_cast<uint8_t>(inspector::TraceFlags::HasAlloc);
+    return static_cast<uint8_t>((flags & ~(memory | alloc)) |
+                                (analysis.has_memory ? memory : 0) |
+                                (analysis.has_alloc ? alloc : 0));
+}
+
 struct StoredTraceSummary {
     int64_t id = 0;
     uint32_t pid = 0;

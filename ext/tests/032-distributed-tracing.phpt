@@ -176,7 +176,7 @@ PHP;
         ? (string)shell_exec(escapeshellarg($dumpBin) . ' ' . escapeshellarg($r5['files'][0]) . ' --summary --http')
         : '';
     echo "6_cli=" . (
-        str_contains($dump, 'Trace v8') &&
+        str_contains($dump, 'Trace v9') &&
         str_contains($dump, 'Trace ID: 4bf92f3577b34da6a3ce929d0e0e4736') &&
         str_contains($dump, 'service=api-gw') &&
         str_contains($dump, 'span=')

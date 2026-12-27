@@ -26,7 +26,8 @@ inline constexpr uint16_t kTraceFormatVersionV4 = 4;
 inline constexpr uint16_t kTraceFormatVersionV5 = 5;
 inline constexpr uint16_t kTraceFormatVersionV6 = 6;
 inline constexpr uint16_t kTraceFormatVersionV7 = 7;
-inline constexpr uint16_t kTraceFormatVersion = 8;
+inline constexpr uint16_t kTraceFormatVersionV8 = 8;
+inline constexpr uint16_t kTraceFormatVersion = 9;
 
 enum class TraceFlags : uint8_t {
     None = 0,
@@ -37,6 +38,7 @@ enum class TraceFlags : uint8_t {
     HasMemory = 1U << 4,
     ErrorsTruncated = 1U << 5,
     RedisTruncated = 1U << 6,
+    HasAlloc = 1U << 7,
 };
 
 struct TraceHeader {
@@ -206,6 +208,7 @@ struct TraceData {
     std::vector<QueryRecord> queries;
     std::vector<HttpRecord> http_requests;
     std::vector<int64_t> memory_samples;
+    std::vector<AllocSample> alloc_samples;
     std::vector<ErrorRecord> errors;
     std::vector<RedisRecord> redis_commands;
     uint32_t trigger_flags = 0;
@@ -224,7 +227,8 @@ bool serialize_trace(const TraceHeader& header,
                      std::span<const ErrorRecord> errors = {},
                      std::span<const RedisRecord> redis_commands = {},
                      uint32_t trigger_flags = 0,
-                     const TraceContext* trace_context = nullptr) noexcept;
+                     const TraceContext* trace_context = nullptr,
+                     std::span<const AllocSample> alloc_samples = {}) noexcept;
 
 bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept;
 
@@ -240,7 +244,8 @@ bool write_trace_file(std::string_view path,
                       std::span<const ErrorRecord> errors = {},
                       std::span<const RedisRecord> redis_commands = {},
                       uint32_t trigger_flags = 0,
-                      const TraceContext* trace_context = nullptr) noexcept;
+                      const TraceContext* trace_context = nullptr,
+                      std::span<const AllocSample> alloc_samples = {}) noexcept;
 
 bool read_trace_file(std::string_view path, TraceData& out) noexcept;
 

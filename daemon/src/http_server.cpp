@@ -62,6 +62,14 @@ void append_json_i64_or_null(std::string& out, bool present, int64_t v) {
     out.append(std::to_string(v));
 }
 
+void append_json_u64_or_null(std::string& out, bool present, uint64_t v) {
+    if (!present) {
+        out.append("null");
+        return;
+    }
+    out.append(std::to_string(v));
+}
+
 std::string summary_to_json(const StoredTraceSummary& t) {
     std::string out;
     out.reserve(288 + t.method.size() + t.uri.size() + t.endpoint.size() + t.top_symbol.size());
@@ -76,6 +84,9 @@ std::string summary_to_json(const StoredTraceSummary& t) {
     out.append(",\"has_memory\":");
     out.append((t.flags & static_cast<uint8_t>(inspector::TraceFlags::HasMemory)) != 0 ? "true"
                                                                                        : "false");
+    out.append(",\"has_alloc\":");
+    out.append((t.flags & static_cast<uint8_t>(inspector::TraceFlags::HasAlloc)) != 0 ? "true"
+                                                                                      : "false");
     out.append(",\"method\":");
     append_json_string(out, t.method);
     out.append(",\"uri\":");
@@ -557,6 +568,17 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
         }
         out.append(",\"total_net_memory_bytes\":");
         append_json_i64_or_null(out, analysis.has_total_net_memory, analysis.total_net_memory_bytes);
+        out.append(",\"has_alloc\":");
+        out.append(analysis.has_alloc ? "true" : "false");
+        out.append(",\"has_total_alloc\":");
+        out.append(analysis.has_total_alloc ? "true" : "false");
+        out.append(",\"total_alloc_bytes\":");
+        append_json_u64_or_null(out, analysis.has_total_alloc, analysis.total_alloc_bytes);
+        out.append(",\"total_alloc_count\":");
+        append_json_u64_or_null(out, analysis.has_total_alloc, analysis.total_alloc_count);
+        out.append(",\"total_freed_bytes\":");
+        append_json_u64_or_null(
+            out, analysis.has_total_alloc && analysis.has_total_net_memory, analysis.total_freed_bytes);
     }
     out.append("},\"symbols\":{");
 
@@ -621,6 +643,20 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
         append_json_i64_or_null(out, analysis.has_memory, hs.max_net_memory_bytes);
         out.append(",\"min_net_memory_bytes\":");
         append_json_i64_or_null(out, analysis.has_memory, hs.min_net_memory_bytes);
+        out.append(",\"alloc_bytes\":");
+        append_json_u64_or_null(out, analysis.has_alloc, hs.alloc_bytes);
+        out.append(",\"self_alloc_bytes\":");
+        append_json_u64_or_null(out, analysis.has_alloc, hs.self_alloc_bytes);
+        out.append(",\"alloc_count\":");
+        append_json_u64_or_null(out, analysis.has_alloc, hs.alloc_count);
+        out.append(",\"self_alloc_count\":");
+        append_json_u64_or_null(out, analysis.has_alloc, hs.self_alloc_count);
+        out.append(",\"freed_bytes\":");
+        append_json_u64_or_null(out, analysis.has_alloc && analysis.has_memory, hs.freed_bytes);
+        out.append(",\"self_freed_bytes\":");
+        append_json_u64_or_null(out, analysis.has_alloc && analysis.has_memory, hs.self_freed_bytes);
+        out.append(",\"max_alloc_bytes\":");
+        append_json_u64_or_null(out, analysis.has_alloc, hs.max_alloc_bytes);
         out.append(",\"incomplete\":");
         out.append(hs.incomplete ? "true" : "false");
         out.push_back('}');
@@ -670,6 +706,18 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
         append_json_i64_or_null(out, analysis.has_memory, node.net_memory_bytes);
         out.append(",\"self_memory_bytes\":");
         append_json_i64_or_null(out, analysis.has_memory, node.self_memory_bytes);
+        out.append(",\"alloc_bytes\":");
+        append_json_u64_or_null(out, analysis.has_alloc, node.alloc_bytes);
+        out.append(",\"self_alloc_bytes\":");
+        append_json_u64_or_null(out, analysis.has_alloc, node.self_alloc_bytes);
+        out.append(",\"alloc_count\":");
+        append_json_u64_or_null(out, analysis.has_alloc, node.alloc_count);
+        out.append(",\"self_alloc_count\":");
+        append_json_u64_or_null(out, analysis.has_alloc, node.self_alloc_count);
+        out.append(",\"freed_bytes\":");
+        append_json_u64_or_null(out, analysis.has_alloc && analysis.has_memory, node.freed_bytes);
+        out.append(",\"self_freed_bytes\":");
+        append_json_u64_or_null(out, analysis.has_alloc && analysis.has_memory, node.self_freed_bytes);
         out.append(",\"children\":[");
         for (size_t c = 0; c < node.children.size(); ++c) {
             if (c > 0) {
@@ -1076,6 +1124,20 @@ std::string build_chrome_trace_json(const inspector::TraceData& trace,
             out.append(",\"self_mem_b\":");
             out.append(std::to_string(node.self_memory_bytes));
         }
+        if (analysis.has_alloc) {
+            out.append(",\"alloc_b\":");
+            out.append(std::to_string(node.alloc_bytes));
+            out.append(",\"self_alloc_b\":");
+            out.append(std::to_string(node.self_alloc_bytes));
+            out.append(",\"alloc_cnt\":");
+            out.append(std::to_string(node.alloc_count));
+            out.append(",\"self_alloc_cnt\":");
+            out.append(std::to_string(node.self_alloc_count));
+            if (analysis.has_memory) {
+                out.append(",\"freed_b\":");
+                out.append(std::to_string(node.freed_bytes));
+            }
+        }
         out.append("}}");
     }
 
@@ -1352,6 +1414,32 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
     append_json_i64_or_null(out, cmp.base_has_total_net_memory, cmp.base_net_memory_bytes);
     out.append(",\"target_net_memory_bytes\":");
     append_json_i64_or_null(out, cmp.target_has_total_net_memory, cmp.target_net_memory_bytes);
+    out.append(",\"base_has_alloc\":");
+    out.append(cmp.base_has_alloc ? "true" : "false");
+    out.append(",\"target_has_alloc\":");
+    out.append(cmp.target_has_alloc ? "true" : "false");
+    out.append(",\"alloc_comparable\":");
+    out.append(cmp.alloc_comparable ? "true" : "false");
+    out.append(",\"base_has_total_alloc\":");
+    out.append(cmp.base_has_total_alloc ? "true" : "false");
+    out.append(",\"target_has_total_alloc\":");
+    out.append(cmp.target_has_total_alloc ? "true" : "false");
+    out.append(",\"total_alloc_comparable\":");
+    out.append(cmp.total_alloc_comparable ? "true" : "false");
+    out.append(",\"base_alloc_bytes\":");
+    append_json_u64_or_null(out, cmp.base_has_total_alloc, cmp.base_alloc_bytes);
+    out.append(",\"target_alloc_bytes\":");
+    append_json_u64_or_null(out, cmp.target_has_total_alloc, cmp.target_alloc_bytes);
+    out.append(",\"base_alloc_count\":");
+    append_json_u64_or_null(out, cmp.base_has_total_alloc, cmp.base_alloc_count);
+    out.append(",\"target_alloc_count\":");
+    append_json_u64_or_null(out, cmp.target_has_total_alloc, cmp.target_alloc_count);
+    out.append(",\"base_freed_bytes\":");
+    append_json_u64_or_null(
+        out, cmp.base_has_total_alloc && cmp.base_has_total_net_memory, cmp.base_freed_bytes);
+    out.append(",\"target_freed_bytes\":");
+    append_json_u64_or_null(
+        out, cmp.target_has_total_alloc && cmp.target_has_total_net_memory, cmp.target_freed_bytes);
     out.append(",\"mode_mismatch\":");
     out.append(cmp.mode_mismatch ? "true" : "false");
     out.append(",\"base_mode\":");
@@ -1369,6 +1457,13 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
     out.append(std::to_string(cmp.delta_peak_memory_bytes));
     out.append(",\"net_memory_bytes\":");
     append_json_i64_or_null(out, cmp.total_net_memory_comparable, cmp.delta_net_memory_bytes);
+    out.append(",\"alloc_bytes\":");
+    append_json_i64_or_null(out, cmp.total_alloc_comparable, cmp.delta_alloc_bytes);
+    out.append(",\"alloc_count\":");
+    append_json_i64_or_null(out, cmp.total_alloc_comparable, cmp.delta_alloc_count);
+    out.append(",\"freed_bytes\":");
+    append_json_i64_or_null(
+        out, cmp.total_alloc_comparable && cmp.total_net_memory_comparable, cmp.delta_freed_bytes);
     out.append(",\"total_calls\":");
     out.append(std::to_string(cmp.delta_total_calls));
     out.append(",\"total_queries\":");
@@ -1485,6 +1580,32 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
         append_json_i64_or_null(out, fn.has_memory, fn.target_self_memory_bytes);
         out.append(",\"delta_self_memory_bytes\":");
         append_json_i64_or_null(out, fn.has_memory, fn.delta_self_memory_bytes);
+        out.append(",\"has_alloc\":");
+        out.append(fn.has_alloc ? "true" : "false");
+        out.append(",\"base_alloc_bytes\":");
+        append_json_u64_or_null(out, fn.has_alloc, fn.base_alloc_bytes);
+        out.append(",\"target_alloc_bytes\":");
+        append_json_u64_or_null(out, fn.has_alloc, fn.target_alloc_bytes);
+        out.append(",\"delta_alloc_bytes\":");
+        append_json_i64_or_null(out, fn.has_alloc, fn.delta_alloc_bytes);
+        out.append(",\"base_self_alloc_bytes\":");
+        append_json_u64_or_null(out, fn.has_alloc, fn.base_self_alloc_bytes);
+        out.append(",\"target_self_alloc_bytes\":");
+        append_json_u64_or_null(out, fn.has_alloc, fn.target_self_alloc_bytes);
+        out.append(",\"delta_self_alloc_bytes\":");
+        append_json_i64_or_null(out, fn.has_alloc, fn.delta_self_alloc_bytes);
+        out.append(",\"base_alloc_count\":");
+        append_json_u64_or_null(out, fn.has_alloc, fn.base_alloc_count);
+        out.append(",\"target_alloc_count\":");
+        append_json_u64_or_null(out, fn.has_alloc, fn.target_alloc_count);
+        out.append(",\"delta_alloc_count\":");
+        append_json_i64_or_null(out, fn.has_alloc, fn.delta_alloc_count);
+        out.append(",\"base_self_alloc_count\":");
+        append_json_u64_or_null(out, fn.has_alloc, fn.base_self_alloc_count);
+        out.append(",\"target_self_alloc_count\":");
+        append_json_u64_or_null(out, fn.has_alloc, fn.target_self_alloc_count);
+        out.append(",\"delta_self_alloc_count\":");
+        append_json_i64_or_null(out, fn.has_alloc, fn.delta_self_alloc_count);
         out.append(",\"base_incomplete\":");
         out.append(fn.base_incomplete ? "true" : "false");
         out.append(",\"target_incomplete\":");

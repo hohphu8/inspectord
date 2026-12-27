@@ -502,6 +502,10 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
         if (!mem_view.empty()) {
             hdr_flags |= static_cast<uint8_t>(TraceFlags::HasMemory);
         }
+        const auto alloc_view = buffer_.alloc_view();
+        if (!alloc_view.empty()) {
+            hdr_flags |= static_cast<uint8_t>(TraceFlags::HasAlloc);
+        }
 
         TraceHeader header{};
         header.mode = static_cast<uint8_t>(current_mode_);
@@ -543,7 +547,8 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
                                      errors_,
                                      redis_commands_,
                                      trigger_flags,
-                                     emit_tc)) {
+                                     emit_tc,
+                                     alloc_view)) {
                     last_trace_path_ = std::move(path);
                 }
             } catch (...) {
@@ -565,7 +570,8 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
                                        errors_,
                                        redis_commands_,
                                        trigger_flags,
-                                       emit_tc)) {
+                                       emit_tc,
+                                       alloc_view)) {
                 ++socket_sent_count_;
             } else {
                 ++socket_failed_count_;

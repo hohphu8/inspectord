@@ -72,6 +72,24 @@ std::string format_signed_bytes(int64_t bytes) {
     return std::string(buf);
 }
 
+std::string format_unsigned_bytes(uint64_t bytes) {
+    if (bytes == 0) {
+        return "0B";
+    }
+    const double mag = static_cast<double>(bytes);
+    char buf[48];
+    if (mag >= 1024.0 * 1024.0 * 1024.0) {
+        std::snprintf(buf, sizeof(buf), "%.2fGB", mag / (1024.0 * 1024.0 * 1024.0));
+    } else if (mag >= 1024.0 * 1024.0) {
+        std::snprintf(buf, sizeof(buf), "%.2fMB", mag / (1024.0 * 1024.0));
+    } else if (mag >= 1024.0) {
+        std::snprintf(buf, sizeof(buf), "%.1fKB", mag / 1024.0);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%" PRIu64 "B", bytes);
+    }
+    return std::string(buf);
+}
+
 const inspector::Symbol* find_symbol(const inspector::TraceData& data, uint32_t id) noexcept {
     if (id == 0 || id > data.symbols.size()) {
         return nullptr;
@@ -105,6 +123,26 @@ void print_summary(const inspector::TraceData& data, const inspector::AnalysisRe
         std::printf("Net mem:  partial (missing RequestEnd; per-span deltas observed)\n");
     } else {
         std::printf("Net mem:  N/A (memory capture disabled)\n");
+    }
+    if (analysis.has_total_alloc) {
+        const std::string ab_str = format_unsigned_bytes(analysis.total_alloc_bytes);
+        if (analysis.has_total_net_memory) {
+            const std::string fb_str = format_unsigned_bytes(analysis.total_freed_bytes);
+            std::printf("Alloc:    %s (%" PRIu64 " bytes, %" PRIu64 " allocs, freed %s)\n",
+                        ab_str.c_str(),
+                        analysis.total_alloc_bytes,
+                        analysis.total_alloc_count,
+                        fb_str.c_str());
+        } else {
+            std::printf("Alloc:    %s (%" PRIu64 " bytes, %" PRIu64 " allocs)\n",
+                        ab_str.c_str(),
+                        analysis.total_alloc_bytes,
+                        analysis.total_alloc_count);
+        }
+    } else if (analysis.has_alloc) {
+        std::printf("Alloc:    partial (missing RequestEnd; per-span allocations observed)\n");
+    } else {
+        std::printf("Alloc:    N/A (allocator tracking disabled)\n");
     }
     std::printf("Symbols:  %" PRIu32 "\n", data.header.symbol_count);
     std::printf("Calls:    %" PRIu64 " (events: %" PRIu32 ", dropped: %" PRIu64 ")\n",
@@ -349,7 +387,8 @@ void print_queries(const inspector::TraceData& data, const inspector::AnalysisRe
 void print_hotspots(const inspector::TraceData& data,
                     const inspector::AnalysisResult& analysis,
                     size_t limit,
-                    bool sort_mem = false) {
+                    bool sort_mem = false,
+                    bool sort_alloc = false) {
     const double total_ns =
         (data.header.duration_ns > 0) ? static_cast<double>(data.header.duration_ns) : 1.0;
 
@@ -358,7 +397,25 @@ void print_hotspots(const inspector::TraceData& data,
     for (const auto& hs : analysis.hotspots) {
         rows.push_back(&hs);
     }
-    if (sort_mem && analysis.has_memory) {
+    if (sort_alloc && analysis.has_alloc) {
+        std::sort(rows.begin(),
+                  rows.end(),
+                  [](const inspector::FunctionSummary* a, const inspector::FunctionSummary* b) {
+                      if (a->self_alloc_bytes != b->self_alloc_bytes) {
+                          return a->self_alloc_bytes > b->self_alloc_bytes;
+                      }
+                      if (a->alloc_bytes != b->alloc_bytes) {
+                          return a->alloc_bytes > b->alloc_bytes;
+                      }
+                      if (a->self_alloc_count != b->self_alloc_count) {
+                          return a->self_alloc_count > b->self_alloc_count;
+                      }
+                      if (a->observed_self_ns != b->observed_self_ns) {
+                          return a->observed_self_ns > b->observed_self_ns;
+                      }
+                      return a->symbol_id < b->symbol_id;
+                  });
+    } else if (sort_mem && analysis.has_memory) {
         std::sort(rows.begin(),
                   rows.end(),
                   [](const inspector::FunctionSummary* a, const inspector::FunctionSummary* b) {
@@ -375,18 +432,36 @@ void print_hotspots(const inspector::TraceData& data,
                   });
     }
 
-    std::printf("\n%-8s %-6s %-11s %-11s %-11s %-11s %-12s %-7s %-11s %-11s %s\n",
-                "CALLS",
-                "REC",
-                "WALL(ms)",
-                "ACTIVE(ms)",
-                "SUSP(ms)",
-                "UNOBS(ms)",
-                "OBS_SELF(ms)",
-                "SELF%",
-                "NET_MEM",
-                "SELF_MEM",
-                "SYMBOL");
+    if (analysis.has_alloc) {
+        std::printf("\n%-8s %-6s %-11s %-11s %-11s %-11s %-12s %-7s %-11s %-11s %-11s %-11s %-9s %s\n",
+                    "CALLS",
+                    "REC",
+                    "WALL(ms)",
+                    "ACTIVE(ms)",
+                    "SUSP(ms)",
+                    "UNOBS(ms)",
+                    "OBS_SELF(ms)",
+                    "SELF%",
+                    "NET_MEM",
+                    "SELF_MEM",
+                    "ALLOC",
+                    "SELF_ALLOC",
+                    "ALLOCS",
+                    "SYMBOL");
+    } else {
+        std::printf("\n%-8s %-6s %-11s %-11s %-11s %-11s %-12s %-7s %-11s %-11s %s\n",
+                    "CALLS",
+                    "REC",
+                    "WALL(ms)",
+                    "ACTIVE(ms)",
+                    "SUSP(ms)",
+                    "UNOBS(ms)",
+                    "OBS_SELF(ms)",
+                    "SELF%",
+                    "NET_MEM",
+                    "SELF_MEM",
+                    "SYMBOL");
+    }
 
     const size_t count = (limit == 0) ? rows.size() : std::min(limit, rows.size());
 
@@ -406,20 +481,42 @@ void print_hotspots(const inspector::TraceData& data,
         const std::string self_mem_s =
             analysis.has_memory ? format_signed_bytes(hs.self_memory_bytes) : std::string("N/A");
 
-        std::printf("%-8" PRIu64 " %-6" PRIu64
-                    " %-11.3f %-11.3f %-11.3f %-11.3f %-12.3f %-6.1f%% %-11s %-11s %s%s\n",
-                    hs.call_count,
-                    hs.recursive_calls,
-                    wall_ms,
-                    active_ms,
-                    susp_ms,
-                    unobs_ms,
-                    self_ms,
-                    self_pct,
-                    net_mem_s.c_str(),
-                    self_mem_s.c_str(),
-                    name,
-                    hs.incomplete ? " [incomplete]" : "");
+        if (analysis.has_alloc) {
+            const std::string alloc_s = format_unsigned_bytes(hs.alloc_bytes);
+            const std::string salloc_s = format_unsigned_bytes(hs.self_alloc_bytes);
+            std::printf("%-8" PRIu64 " %-6" PRIu64
+                        " %-11.3f %-11.3f %-11.3f %-11.3f %-12.3f %-6.1f%% %-11s %-11s %-11s %-11s %-9" PRIu64 " %s%s\n",
+                        hs.call_count,
+                        hs.recursive_calls,
+                        wall_ms,
+                        active_ms,
+                        susp_ms,
+                        unobs_ms,
+                        self_ms,
+                        self_pct,
+                        net_mem_s.c_str(),
+                        self_mem_s.c_str(),
+                        alloc_s.c_str(),
+                        salloc_s.c_str(),
+                        hs.self_alloc_count,
+                        name,
+                        hs.incomplete ? " [incomplete]" : "");
+        } else {
+            std::printf("%-8" PRIu64 " %-6" PRIu64
+                        " %-11.3f %-11.3f %-11.3f %-11.3f %-12.3f %-6.1f%% %-11s %-11s %s%s\n",
+                        hs.call_count,
+                        hs.recursive_calls,
+                        wall_ms,
+                        active_ms,
+                        susp_ms,
+                        unobs_ms,
+                        self_ms,
+                        self_pct,
+                        net_mem_s.c_str(),
+                        self_mem_s.c_str(),
+                        name,
+                        hs.incomplete ? " [incomplete]" : "");
+        }
     }
 
     if (data.header.mode == 0 && count > 0) {
@@ -461,6 +558,14 @@ void print_tree_node(const inspector::TraceData& data,
         const std::string net_m = format_signed_bytes(node.net_memory_bytes);
         const std::string self_m = format_signed_bytes(node.self_memory_bytes);
         std::printf(" net_mem=%s self_mem=%s", net_m.c_str(), self_m.c_str());
+    }
+    if (analysis.has_alloc) {
+        const std::string ab = format_unsigned_bytes(node.alloc_bytes);
+        const std::string sab = format_unsigned_bytes(node.self_alloc_bytes);
+        std::printf(" alloc=%s self_alloc=%s allocs=%" PRIu64,
+                    ab.c_str(),
+                    sab.c_str(),
+                    node.alloc_count);
     }
     if (node.fiber_id > 0) {
         std::printf(" [fiber=%" PRIu32 "]", node.fiber_id);
@@ -591,6 +696,18 @@ bool write_chrome_trace(const char* out_path,
                          ",\"net_mem_b\":%" PRId64 ",\"self_mem_b\":%" PRId64,
                          node.net_memory_bytes,
                          node.self_memory_bytes);
+        }
+        if (analysis.has_alloc) {
+            std::fprintf(fp,
+                         ",\"alloc_b\":%" PRIu64 ",\"self_alloc_b\":%" PRIu64
+                         ",\"alloc_cnt\":%" PRIu64 ",\"self_alloc_cnt\":%" PRIu64,
+                         node.alloc_bytes,
+                         node.self_alloc_bytes,
+                         node.alloc_count,
+                         node.self_alloc_count);
+            if (analysis.has_memory) {
+                std::fprintf(fp, ",\"freed_b\":%" PRIu64, node.freed_bytes);
+            }
         }
         std::fprintf(fp, "}}");
     }
@@ -837,6 +954,17 @@ void print_compare(const inspector::TraceData& base_data,
                 cmp.delta_n_plus_one_groups,
                 cmp.fixed_n_plus_one,
                 cmp.new_n_plus_one);
+    if (cmp.base_has_alloc || cmp.target_has_alloc) {
+        if (cmp.total_alloc_comparable) {
+            const std::string d_ab = format_signed_bytes(cmp.delta_alloc_bytes);
+            std::printf("Alloc:    %s (%+" PRId64 " allocs)\n", d_ab.c_str(), cmp.delta_alloc_count);
+        } else {
+            std::printf("Alloc:    N/A (%s)\n",
+                        (!cmp.base_has_alloc || !cmp.target_has_alloc)
+                            ? "allocator tracking disabled on one side"
+                            : "partial trace missing RequestEnd");
+        }
+    }
     if (!cmp.http_requests.empty() || cmp.delta_total_http_requests != 0 ||
         cmp.delta_http_errors != 0 || cmp.delta_http_wall_ns != 0) {
         std::printf("HTTP:     %+" PRId64 " req (wall %+.3f ms, sum %+.3f ms) | Errors: %+" PRId64
@@ -1300,12 +1428,13 @@ void print_redis(const inspector::TraceData& data, const inspector::AnalysisResu
 void print_usage(FILE* stream, const char* prog) {
     std::fprintf(
         stream,
-        "Usage: %s <trace.itrace|trace_dir> [--summary] [--tree] [--hotspots] [--sort-mem] [--queries] [--http] [--errors] [--redis] [--insights] [--json] [--events] [--chrome-trace <out.json>] [--compare <target.itrace|target_dir>] [--assert <expr>]... [--config <budgets.yml>] [--warmup <N>] [--route <pattern>] [--format text|json|markdown] [--allow-inconclusive] [--allow-endpoint-mismatch]\n",
+        "Usage: %s <trace.itrace|trace_dir> [--summary] [--tree] [--hotspots] [--sort-mem] [--sort-alloc] [--queries] [--http] [--errors] [--redis] [--insights] [--json] [--events] [--chrome-trace <out.json>] [--compare <target.itrace|target_dir>] [--assert <expr>]... [--config <budgets.yml>] [--warmup <N>] [--route <pattern>] [--format text|json|markdown] [--allow-inconclusive] [--allow-endpoint-mismatch]\n",
         prog);
 }
 
 bool is_known_option(std::string_view arg) noexcept {
     return arg == "--summary" || arg == "--tree" || arg == "--hotspots" || arg == "--sort-mem" ||
+           arg == "--sort-alloc" ||
            arg == "--queries" || arg == "--http" || arg == "--errors" || arg == "--redis" ||
            arg == "--insights" || arg == "--json" || arg == "--events" || arg == "--chrome-trace" ||
            arg == "--compare" || arg == "--assert" || arg == "--config" || arg == "--budgets" ||
@@ -1372,6 +1501,7 @@ int main(int argc, char** argv) {
     bool show_tree = false;
     bool show_hotspots = false;
     bool sort_mem = false;
+    bool sort_alloc = false;
     bool show_queries = false;
     bool show_http = false;
     bool show_errors = false;
@@ -1400,6 +1530,9 @@ int main(int argc, char** argv) {
             show_hotspots = true;
         } else if (arg == "--sort-mem") {
             sort_mem = true;
+            show_hotspots = true;
+        } else if (arg == "--sort-alloc") {
+            sort_alloc = true;
             show_hotspots = true;
         } else if (arg == "--queries") {
             show_queries = true;
@@ -1536,7 +1669,8 @@ int main(int argc, char** argv) {
     }
 
     if (gate_mode) {
-        if (show_summary || show_tree || show_hotspots || sort_mem || show_queries || show_http ||
+        if (show_summary || show_tree || show_hotspots || sort_mem || sort_alloc || show_queries ||
+            show_http ||
             show_errors || show_redis || show_insights || show_events ||
             chrome_trace_path != nullptr) {
             std::fprintf(stderr,
@@ -1748,12 +1882,12 @@ int main(int argc, char** argv) {
     if (show_summary) {
         print_summary(data, analysis);
         if (!show_hotspots && !analysis.hotspots.empty()) {
-            print_hotspots(data, analysis, 10, sort_mem);
+            print_hotspots(data, analysis, 10, sort_mem, sort_alloc);
         }
         printed_any = true;
     }
     if (show_hotspots) {
-        print_hotspots(data, analysis, 0, sort_mem);
+        print_hotspots(data, analysis, 0, sort_mem, sort_alloc);
         printed_any = true;
     }
     if (show_queries) {

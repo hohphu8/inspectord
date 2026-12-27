@@ -390,6 +390,9 @@ constexpr MetricSpec kMetricSpecs[] = {
     {"calls",                  "Function calls",         AssertUnit::Count,   false, false, false, AssertUnit::Count},
     {"peak_memory",            "Peak memory",            AssertUnit::Bytes,   false, false, false, AssertUnit::Bytes},
     {"net_memory",             "Net memory",             AssertUnit::Bytes,   false, true,  false, AssertUnit::Bytes},
+    {"alloc_bytes",            "Allocated bytes",        AssertUnit::Bytes,   false, false, false, AssertUnit::Bytes},
+    {"alloc_count",            "Allocations",            AssertUnit::Count,   false, false, false, AssertUnit::Count},
+    {"freed_bytes",            "Freed bytes",            AssertUnit::Bytes,   false, false, false, AssertUnit::Bytes},
     {"queries",                "SQL queries",            AssertUnit::Count,   false, false, false, AssertUnit::Count},
     {"sql_time",               "SQL time",               AssertUnit::TimeNs,  false, false, false, AssertUnit::TimeNs},
     {"n_plus_one",             "SQL N+1 groups",         AssertUnit::Count,   false, false, false, AssertUnit::Count},
@@ -423,6 +426,18 @@ constexpr MetricSpec kMetricSpecs[] = {
     {"net_memory.p95",         "Net memory p95",         AssertUnit::Bytes,   false, true,  false, AssertUnit::Bytes},
     {"net_memory.p99",         "Net memory p99",         AssertUnit::Bytes,   false, true,  false, AssertUnit::Bytes},
     {"net_memory.max",         "Net memory max",         AssertUnit::Bytes,   false, true,  false, AssertUnit::Bytes},
+    {"alloc_bytes.p50",        "Allocated p50",          AssertUnit::Bytes,   false, false, false, AssertUnit::Bytes},
+    {"alloc_bytes.p95",        "Allocated p95",          AssertUnit::Bytes,   false, false, false, AssertUnit::Bytes},
+    {"alloc_bytes.p99",        "Allocated p99",          AssertUnit::Bytes,   false, false, false, AssertUnit::Bytes},
+    {"alloc_bytes.max",        "Allocated max",          AssertUnit::Bytes,   false, false, false, AssertUnit::Bytes},
+    {"alloc_count.p50",        "Allocations p50",        AssertUnit::Count,   false, false, false, AssertUnit::Count},
+    {"alloc_count.p95",        "Allocations p95",        AssertUnit::Count,   false, false, false, AssertUnit::Count},
+    {"alloc_count.p99", "Allocations p99", AssertUnit::Count, false, false, false, AssertUnit::Count},
+    {"alloc_count.max",        "Allocations max",        AssertUnit::Count,   false, false, false, AssertUnit::Count},
+    {"freed_bytes.p50",        "Freed p50",              AssertUnit::Bytes,   false, false, false, AssertUnit::Bytes},
+    {"freed_bytes.p95",        "Freed p95",              AssertUnit::Bytes,   false, false, false, AssertUnit::Bytes},
+    {"freed_bytes.p99", "Freed p99", AssertUnit::Bytes, false, false, false, AssertUnit::Bytes},
+    {"freed_bytes.max",        "Freed max",              AssertUnit::Bytes,   false, false, false, AssertUnit::Bytes},
     {"queries.p50",            "SQL queries p50",        AssertUnit::Count,   false, false, false, AssertUnit::Count},
     {"queries.p95",            "SQL queries p95",        AssertUnit::Count,   false, false, false, AssertUnit::Count},
     {"queries.max",            "SQL queries max",        AssertUnit::Count,   false, false, false, AssertUnit::Count},
@@ -465,6 +480,36 @@ constexpr MetricSpec kMetricSpecs[] = {
     {"net_memory.p50.delta",   "Net memory p50",         AssertUnit::Bytes,   true,  true,  false, AssertUnit::Bytes},
     {"net_memory.p95.delta",   "Net memory p95",         AssertUnit::Bytes,   true,  true,  false, AssertUnit::Bytes},
     {"net_memory.max.delta",   "Net memory max",         AssertUnit::Bytes,   true,  true,  false, AssertUnit::Bytes},
+    {"alloc_bytes.delta",                 "Allocated bytes",       AssertUnit::Bytes, true, true, false, AssertUnit::Bytes},
+    {"alloc_bytes.regression_pct",        "Allocated bytes %",     AssertUnit::Percent, true, true, true, AssertUnit::Bytes},
+    {"alloc_bytes.p50.delta",             "Allocated p50",         AssertUnit::Bytes, true, true, false, AssertUnit::Bytes},
+    {"alloc_bytes.p50.regression_pct",    "Allocated p50 %",       AssertUnit::Percent, true, true, true, AssertUnit::Bytes},
+    {"alloc_bytes.p95.delta",             "Allocated p95",         AssertUnit::Bytes, true, true, false, AssertUnit::Bytes},
+    {"alloc_bytes.p95.regression_pct",    "Allocated p95 %",       AssertUnit::Percent, true, true, true, AssertUnit::Bytes},
+    {"alloc_bytes.p99.delta",             "Allocated p99",         AssertUnit::Bytes, true, true, false, AssertUnit::Bytes},
+    {"alloc_bytes.p99.regression_pct",    "Allocated p99 %",       AssertUnit::Percent, true, true, true, AssertUnit::Bytes},
+    {"alloc_bytes.max.delta",             "Allocated max",         AssertUnit::Bytes, true, true, false, AssertUnit::Bytes},
+    {"alloc_bytes.max.regression_pct",    "Allocated max %",       AssertUnit::Percent, true, true, true, AssertUnit::Bytes},
+    {"alloc_count.delta",                 "Allocations",           AssertUnit::Count, true, true, false, AssertUnit::Count},
+    {"alloc_count.regression_pct",        "Allocations %",         AssertUnit::Percent, true, true, true, AssertUnit::Count},
+    {"alloc_count.p50.delta",             "Allocations p50",       AssertUnit::Count, true, true, false, AssertUnit::Count},
+    {"alloc_count.p50.regression_pct",    "Allocations p50 %",     AssertUnit::Percent, true, true, true, AssertUnit::Count},
+    {"alloc_count.p95.delta",             "Allocations p95",       AssertUnit::Count, true, true, false, AssertUnit::Count},
+    {"alloc_count.p95.regression_pct",    "Allocations p95 %",     AssertUnit::Percent, true, true, true, AssertUnit::Count},
+    {"alloc_count.p99.delta",             "Allocations p99",       AssertUnit::Count, true, true, false, AssertUnit::Count},
+    {"alloc_count.p99.regression_pct",    "Allocations p99 %",     AssertUnit::Percent, true, true, true, AssertUnit::Count},
+    {"alloc_count.max.delta",             "Allocations max",       AssertUnit::Count, true, true, false, AssertUnit::Count},
+    {"alloc_count.max.regression_pct",    "Allocations max %",     AssertUnit::Percent, true, true, true, AssertUnit::Count},
+    {"freed_bytes.delta",                 "Freed bytes",           AssertUnit::Bytes, true, true, false, AssertUnit::Bytes},
+    {"freed_bytes.regression_pct",        "Freed bytes %",         AssertUnit::Percent, true, true, true, AssertUnit::Bytes},
+    {"freed_bytes.p50.delta",             "Freed p50",             AssertUnit::Bytes, true, true, false, AssertUnit::Bytes},
+    {"freed_bytes.p50.regression_pct",    "Freed p50 %",           AssertUnit::Percent, true, true, true, AssertUnit::Bytes},
+    {"freed_bytes.p95.delta",             "Freed p95",             AssertUnit::Bytes, true, true, false, AssertUnit::Bytes},
+    {"freed_bytes.p95.regression_pct",    "Freed p95 %",           AssertUnit::Percent, true, true, true, AssertUnit::Bytes},
+    {"freed_bytes.p99.delta",             "Freed p99",             AssertUnit::Bytes, true, true, false, AssertUnit::Bytes},
+    {"freed_bytes.p99.regression_pct",    "Freed p99 %",           AssertUnit::Percent, true, true, true, AssertUnit::Bytes},
+    {"freed_bytes.max.delta",             "Freed max",             AssertUnit::Bytes, true, true, false, AssertUnit::Bytes},
+    {"freed_bytes.max.regression_pct",    "Freed max %",           AssertUnit::Percent, true, true, true, AssertUnit::Bytes},
     {"calls.delta",            "Calls delta",            AssertUnit::Count,   true,  true,  false, AssertUnit::Count},
     {"queries.delta",          "SQL queries delta",      AssertUnit::Count,   true,  true,  false, AssertUnit::Count},
     {"queries.p50.delta",      "SQL queries p50 delta",  AssertUnit::Count,   true,  true,  false, AssertUnit::Count},
@@ -913,6 +958,28 @@ MetricEval extract_single_metric(std::string_view raw_metric,
         set_exact_i64(m, an.total_net_memory_bytes);
         return m;
     }
+    if (metric == "alloc_bytes" || metric == "alloc_count" || metric == "freed_bytes") {
+        if (metric == "freed_bytes" && an.has_total_alloc && !an.has_total_net_memory) {
+            m.reason = "freed_bytes requires memory samples";
+            m.available = false;
+            return m;
+        }
+        if (!an.has_total_alloc) {
+            m.available = false;
+            m.reason = an.has_alloc ? "allocator tracking is partial (missing RequestEnd)"
+                                    : "allocator tracking disabled in trace";
+            return m;
+        }
+        m.available = true;
+        if (metric == "alloc_bytes") {
+            set_exact_u64(m, an.total_alloc_bytes);
+        } else if (metric == "alloc_count") {
+            set_exact_u64(m, an.total_alloc_count);
+        } else {
+            set_exact_u64(m, an.total_freed_bytes);
+        }
+        return m;
+    }
 
     // All remaining metrics depend on function/SQL/HTTP/Redis/Error hooks, which are
     // disabled in observer_only mode.
@@ -1177,6 +1244,52 @@ MetricEval extract_compare_metric(std::string_view raw_metric,
         }
         m.available = true;
         set_exact_i64(m, cmp.delta_net_memory_bytes);
+        return m;
+    }
+    if (metric == "alloc_bytes.delta" || metric == "alloc_bytes.regression_pct" ||
+        metric == "alloc_count.delta" || metric == "alloc_count.regression_pct" ||
+        metric == "freed_bytes.delta" || metric == "freed_bytes.regression_pct") {
+        if (!cmp.total_alloc_comparable) {
+            m.available = false;
+            if (!cmp.base_has_alloc && !cmp.target_has_alloc) {
+                m.reason = "allocator tracking disabled in base and target traces";
+            } else if (!cmp.base_has_alloc) {
+                m.reason = "allocator tracking disabled in base trace";
+            } else if (!cmp.target_has_alloc) {
+                m.reason = "allocator tracking disabled in target trace";
+            } else {
+                m.reason = "allocator tracking is partial (truncated trace missing RequestEnd)";
+            }
+            return m;
+        }
+        const bool freed = metric.starts_with("freed_bytes.");
+        const bool count = metric.starts_with("alloc_count.");
+        if (freed && !cmp.total_net_memory_comparable) {
+            m.available = false;
+            m.reason = "freed_bytes requires memory samples in both traces";
+            return m;
+        }
+        const int64_t delta = freed ? cmp.delta_freed_bytes
+                                    : (count ? cmp.delta_alloc_count : cmp.delta_alloc_bytes);
+        const uint64_t base = freed ? cmp.base_freed_bytes
+                                    : (count ? cmp.base_alloc_count : cmp.base_alloc_bytes);
+        if (metric.ends_with(".delta")) {
+            m.available = true;
+            set_exact_i64(m, delta);
+            return m;
+        }
+        if (base == 0) {
+            m.available = false;
+            m.reason = "base trace " + std::string(metric.substr(0, metric.find('.'))) + " is 0";
+            return m;
+        }
+        m.available = true;
+        set_exact_pct_ratio(m, delta, base);
+        m.has_guard_delta = true;
+        m.abs_guard_delta = static_cast<double>(delta);
+        m.has_exact_guard = true;
+        m.guard_num = delta;
+        m.guard_den = 1;
         return m;
     }
 

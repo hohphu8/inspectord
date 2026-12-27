@@ -173,7 +173,7 @@ std::string insight_signature(const Diagnostic& d) {
         }
     }
     if (d.category == DiagnosticCategory::Php || d.rule_id == "mem.hotspot" ||
-        d.rule_id == "mem.churn") {
+        d.rule_id == "mem.churn" || d.rule_id == "mem.alloc_hotspot") {
         if (!d.origin_func.empty() || !d.origin_file.empty()) {
             const std::string sym_key = normalize_closure_name(d.origin_func);
             std::string k;
@@ -252,6 +252,8 @@ InsightCompareSummary compare_diagnoses(const TraceData& base_trace,
         (target_trace.header.version == 0 || target_trace.header.version >= kTraceFormatVersionV6);
     const bool mode_mismatch = base_trace.header.mode != target_trace.header.mode;
     const bool mem_comparable = base_analysis.has_memory && target_analysis.has_memory;
+    const bool alloc_comparable = base_analysis.has_alloc && target_analysis.has_alloc;
+    const bool alloc_mode_mismatch = base_analysis.has_alloc != target_analysis.has_alloc;
     const DiagnosisConfig default_cfg{};
 
     struct Bucket {
@@ -292,9 +294,23 @@ InsightCompareSummary compare_diagnoses(const TraceData& base_trace,
             return mode_mismatch || (missing_is_target ? target_events_trunc : base_events_trunc);
         }
         if (present.category == DiagnosticCategory::Memory) {
-            if (present.rule_id == "mem.hotspot" || present.rule_id == "mem.churn") {
+            if (present.rule_id == "mem.hotspot") {
                 return mode_mismatch || !mem_comparable ||
                        (missing_is_target ? target_events_trunc : base_events_trunc);
+            }
+            if (present.rule_id == "mem.churn") {
+                return mode_mismatch || !mem_comparable || alloc_mode_mismatch ||
+                       (missing_is_target ? target_events_trunc : base_events_trunc);
+            }
+            if (present.rule_id == "mem.alloc_hotspot") {
+                return mode_mismatch || !alloc_comparable ||
+                       (missing_is_target ? target_events_trunc : base_events_trunc);
+            }
+            if (present.rule_id == "mem.excessive_allocations") {
+                const bool missing_has_total_alloc =
+                    missing_is_target ? target_analysis.has_total_alloc
+                                      : base_analysis.has_total_alloc;
+                return !missing_has_total_alloc;
             }
             if (present.rule_id == "mem.excessive_growth") {
                 const bool missing_has_net =
@@ -352,7 +368,11 @@ InsightCompareSummary compare_diagnoses(const TraceData& base_trace,
                               ? td->origin_line
                               : (bd != nullptr ? bd->origin_line : 0);
 
-        if (bd != nullptr && td == nullptr) {
+        // A matched signature can still have incompatible measurement domains.
+        if ((ref->rule_id == "mem.churn" && alloc_mode_mismatch) ||
+            (ref->rule_id == "mem.alloc_hotspot" && mode_mismatch)) {
+            row.status = InsightDiffStatus::Incomplete;
+        } else if (bd != nullptr && td == nullptr) {
             if (missing_side_unreliable(*bd, /*missing_is_target=*/true)) {
                 row.status = InsightDiffStatus::Incomplete;
             } else {
@@ -602,6 +622,13 @@ CompareResult compare_traces(const TraceData& base_trace,
     res.target_has_total_net_memory = target_analysis.has_total_net_memory;
     res.total_net_memory_comparable =
         base_analysis.has_total_net_memory && target_analysis.has_total_net_memory;
+    res.base_has_alloc = base_analysis.has_alloc;
+    res.target_has_alloc = target_analysis.has_alloc;
+    res.alloc_comparable = base_analysis.has_alloc && target_analysis.has_alloc;
+    res.base_has_total_alloc = base_analysis.has_total_alloc;
+    res.target_has_total_alloc = target_analysis.has_total_alloc;
+    res.total_alloc_comparable =
+        base_analysis.has_total_alloc && target_analysis.has_total_alloc;
     res.base_mode = base_trace.header.mode;
     res.target_mode = target_trace.header.mode;
     res.mode_mismatch = (base_trace.header.mode != target_trace.header.mode);
@@ -621,6 +648,23 @@ CompareResult compare_traces(const TraceData& base_trace,
     if (res.total_net_memory_comparable) {
         res.delta_net_memory_bytes =
             signed_diff_i64(res.target_net_memory_bytes, res.base_net_memory_bytes);
+    }
+    if (res.base_has_total_alloc) {
+        res.base_alloc_bytes = base_analysis.total_alloc_bytes;
+        res.base_alloc_count = base_analysis.total_alloc_count;
+        res.base_freed_bytes = base_analysis.total_freed_bytes;
+    }
+    if (res.target_has_total_alloc) {
+        res.target_alloc_bytes = target_analysis.total_alloc_bytes;
+        res.target_alloc_count = target_analysis.total_alloc_count;
+        res.target_freed_bytes = target_analysis.total_freed_bytes;
+    }
+    if (res.total_alloc_comparable) {
+        res.delta_alloc_bytes = signed_diff(res.target_alloc_bytes, res.base_alloc_bytes);
+        res.delta_alloc_count = signed_diff(res.target_alloc_count, res.base_alloc_count);
+        if (res.total_net_memory_comparable) {
+            res.delta_freed_bytes = signed_diff(res.target_freed_bytes, res.base_freed_bytes);
+        }
     }
     res.delta_total_calls = signed_diff(target_analysis.total_calls, base_analysis.total_calls);
     res.delta_total_queries = signed_diff(target_analysis.query_analysis.total_queries,
@@ -706,6 +750,12 @@ CompareResult compare_traces(const TraceData& base_trace,
             row.base_self_memory_bytes =
                 sat_add_i64(row.base_self_memory_bytes, hs.self_memory_bytes);
         }
+        if (res.alloc_comparable) {
+            row.base_alloc_bytes += hs.alloc_bytes;
+            row.base_self_alloc_bytes += hs.self_alloc_bytes;
+            row.base_alloc_count += hs.alloc_count;
+            row.base_self_alloc_count += hs.self_alloc_count;
+        }
         row.base_incomplete = row.base_incomplete || hs.incomplete;
     }
 
@@ -724,6 +774,12 @@ CompareResult compare_traces(const TraceData& base_trace,
             row.target_self_memory_bytes =
                 sat_add_i64(row.target_self_memory_bytes, hs.self_memory_bytes);
         }
+        if (res.alloc_comparable) {
+            row.target_alloc_bytes += hs.alloc_bytes;
+            row.target_self_alloc_bytes += hs.self_alloc_bytes;
+            row.target_alloc_count += hs.alloc_count;
+            row.target_self_alloc_count += hs.self_alloc_count;
+        }
         row.target_incomplete = row.target_incomplete || hs.incomplete;
     }
 
@@ -737,6 +793,15 @@ CompareResult compare_traces(const TraceData& base_trace,
                 signed_diff_i64(row.target_net_memory_bytes, row.base_net_memory_bytes);
             row.delta_self_memory_bytes =
                 signed_diff_i64(row.target_self_memory_bytes, row.base_self_memory_bytes);
+        }
+        if (res.alloc_comparable) {
+            row.has_alloc = true;
+            row.delta_alloc_bytes = signed_diff(row.target_alloc_bytes, row.base_alloc_bytes);
+            row.delta_self_alloc_bytes =
+                signed_diff(row.target_self_alloc_bytes, row.base_self_alloc_bytes);
+            row.delta_alloc_count = signed_diff(row.target_alloc_count, row.base_alloc_count);
+            row.delta_self_alloc_count =
+                signed_diff(row.target_self_alloc_count, row.base_self_alloc_count);
         }
 
         const bool base_fn_inc = base_events_incomplete || row.base_incomplete;

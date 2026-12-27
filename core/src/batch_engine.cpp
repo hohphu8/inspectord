@@ -478,6 +478,29 @@ BatchMetricEval extract_batch_single_metric(std::string_view metric,
         m.val = exact_percentile_i64(std::move(vals), pm.pct);
         return m;
     }
+    if (pm.base == "alloc_bytes" || pm.base == "alloc_count" || pm.base == "freed_bytes") {
+        std::vector<int64_t> vals;
+        vals.reserve(batch.size());
+        for (const auto* lt : batch) {
+            if (!lt->analysis.has_total_alloc ||
+                (pm.base == "freed_bytes" && !lt->analysis.has_total_net_memory)) {
+                m.available = false;
+                m.reason = lt->analysis.has_alloc
+                               ? "allocator tracking is partial in batch (missing RequestEnd)"
+                               : "allocator tracking disabled in batch";
+                return m;
+            }
+            const uint64_t raw = (pm.base == "alloc_bytes")
+                                     ? lt->analysis.total_alloc_bytes
+                                     : (pm.base == "alloc_count" ? lt->analysis.total_alloc_count
+                                                                 : lt->analysis.total_freed_bytes);
+            vals.push_back(static_cast<int64_t>(
+                std::min<uint64_t>(raw, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))));
+        }
+        m.available = true;
+        m.val = exact_percentile_i64(std::move(vals), pm.pct);
+        return m;
+    }
 
     // All remaining metrics require instrumentation hooks.
     for (const auto* lt : batch) {
@@ -1074,13 +1097,18 @@ BatchMetricEval extract_batch_compare_metric(std::string_view metric,
         // Both sides must be able to observe each diagnostic being compared.
         // Unrelated domains (e.g. SQL when memory is off) remain comparable.
         const auto mode = base.front()->trace.header.mode;
+        const bool alloc_flag0 = base.front()->analysis.has_alloc;
         bool same_mode = true, have_mem = true, have_net = true;
+        bool have_alloc = true, have_total_alloc = true, same_alloc = true;
         bool have_db = true, have_http = true, have_errors = true, have_redis = true;
         auto coverage = [&](const auto& batch) {
             for (const auto* lt : batch) {
                 same_mode &= lt->trace.header.mode == mode;
                 have_mem &= lt->analysis.has_memory;
                 have_net &= lt->analysis.has_total_net_memory;
+                have_alloc &= lt->analysis.has_alloc;
+                have_total_alloc &= lt->analysis.has_total_alloc;
+                same_alloc &= (lt->analysis.has_alloc == alloc_flag0);
                 have_db &= version_ok(lt->trace, kTraceFormatVersionV2);
                 have_http &= version_ok(lt->trace, kTraceFormatVersionV3);
                 have_errors &= version_ok(lt->trace, kTraceFormatVersionV5);
@@ -1094,7 +1122,10 @@ BatchMetricEval extract_batch_compare_metric(std::string_view metric,
             if (d.category == DiagnosticCategory::Network) return have_http;
             if (d.category == DiagnosticCategory::Errors) return have_errors;
             if (d.category == DiagnosticCategory::Redis) return have_redis;
-            if (d.rule_id == "mem.hotspot" || d.rule_id == "mem.churn") return same_mode && have_mem;
+            if (d.rule_id == "mem.hotspot") return same_mode && have_mem;
+            if (d.rule_id == "mem.churn") return same_mode && have_mem && same_alloc;
+            if (d.rule_id == "mem.alloc_hotspot") return same_mode && have_alloc;
+            if (d.rule_id == "mem.excessive_allocations") return have_total_alloc;
             if (d.category == DiagnosticCategory::Php) return same_mode;
             return true;
         };

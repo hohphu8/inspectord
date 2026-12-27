@@ -553,7 +553,11 @@ const std::vector<DiagnosisRuleInfo>& registered_diagnosis_rules() noexcept {
         {"mem.hotspot", DiagnosticCategory::Memory, "Memory Growth Hotspot",
          "Function with high retained self memory growth at Zend Observer boundaries"},
         {"mem.churn", DiagnosticCategory::Memory, "High Memory Allocation Churn",
-         "Function with high balanced observed growth and release (near-zero net delta)"},
+         "Function with high allocation and release churn (near-zero net delta)"},
+        {"mem.excessive_allocations", DiagnosticCategory::Memory, "Excessive Request Allocations",
+         "High cumulative ZendMM allocated bytes or allocation count during one request"},
+        {"mem.alloc_hotspot", DiagnosticCategory::Memory, "Allocation Hotspot",
+         "Function with high cumulative self allocated bytes or allocation count"},
         {"err.uncaught_exception", DiagnosticCategory::Errors, "Uncaught Exception or Fatal Error",
          "An uncaught Throwable or fatal PHP error terminated or failed the request"},
         {"err.repeated_errors", DiagnosticCategory::Errors, "Repeated Exceptions or PHP Errors",
@@ -1675,6 +1679,7 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
         std::vector<uint32_t> nodes_by_self;
         std::vector<uint32_t> nodes_by_growth;
         std::vector<uint32_t> nodes_by_release;
+        std::vector<uint32_t> nodes_by_alloc;
         std::vector<uint32_t> nodes_by_rec;
     };
     std::unordered_map<uint32_t, SymbolDiagStats> sym_stats;
@@ -1697,6 +1702,9 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
                     sat_add_i64(st.self_released_bytes, sat_neg_to_pos_i64(node.self_memory_bytes));
                 st.nodes_by_release.push_back(i);
             }
+        }
+        if (analysis.has_alloc && node.self_alloc_bytes > 0) {
+            st.nodes_by_alloc.push_back(i);
         }
         st.nodes_by_self.push_back(i);
     }
@@ -2220,6 +2228,9 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
         emit(std::move(d));
     }
 
+    std::unordered_set<uint32_t> emitted_mem_hotspot_syms;
+    std::unordered_set<uint32_t> emitted_mem_churn_syms;
+
     if (analysis.has_memory) {
         std::vector<const FunctionSummary*> mem_hotspot_cands;
         std::vector<const FunctionSummary*> mem_churn_cands;
@@ -2233,14 +2244,28 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
             const int64_t net_self = sat_sub_i64(st.self_growth_bytes, st.self_released_bytes);
             const int64_t abs_net = sat_abs_i64(net_self);
             const int64_t peak_side = std::max(st.self_growth_bytes, st.self_released_bytes);
+
+            // When allocator tracking is active, detect true transient churn (e.g. allocating
+            // 20 MiB and freeing 20 MiB within a single call where observer net delta is ~0).
+            const bool alloc_churn =
+                analysis.has_alloc && fn.has_alloc &&
+                fn.self_alloc_bytes >= static_cast<uint64_t>(config.mem_churn_warn_bytes) &&
+                fn.self_freed_bytes >= static_cast<uint64_t>(config.mem_churn_warn_bytes) &&
+                static_cast<uint64_t>(sat_abs_i64(fn.self_memory_bytes)) <= (fn.self_alloc_bytes / 4ULL);
+
+            if (alloc_churn) {
+                mem_churn_cands.push_back(&fn);
+            }
+            // Large absolute retained growth can coexist with near-zero relative
+            // retention. Keep this observer-based signal stable across tracking modes.
             if (st.self_growth_bytes >= config.mem_hotspot_growth_warn_bytes &&
                 net_self >= (st.self_growth_bytes / 2)) {
                 mem_hotspot_cands.push_back(&fn);
-            } else if (st.self_growth_bytes >= config.mem_churn_warn_bytes &&
+            } else if (!analysis.has_alloc &&
+                       st.self_growth_bytes >= config.mem_churn_warn_bytes &&
                        st.self_released_bytes >= config.mem_churn_warn_bytes &&
                        abs_net <= (peak_side / 4)) {
-                // Balanced observed growth and release with small net delta (true churn,
-                // excluding asymmetric net-release patterns such as +8 MiB / -80 MiB).
+                // Fallback observer-boundary churn heuristic when alloc_tracking is off.
                 mem_churn_cands.push_back(&fn);
             }
         }
@@ -2315,6 +2340,7 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
                        "count"),
             };
             d.related_symbols.push_back(fn->symbol_id);
+            emitted_mem_hotspot_syms.insert(fn->symbol_id);
             for (uint32_t nid : st.nodes_by_growth) {
                 push_limited(d.related_nodes, nid, config.max_related_items);
             }
@@ -2324,6 +2350,9 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
         std::sort(mem_churn_cands.begin(),
                   mem_churn_cands.end(),
                   [&](const FunctionSummary* a, const FunctionSummary* b) {
+                      if (analysis.has_alloc && a->has_alloc && b->has_alloc) {
+                          return a->self_alloc_bytes > b->self_alloc_bytes;
+                      }
                       return sym_stats[a->symbol_id].self_growth_bytes >
                              sym_stats[b->symbol_id].self_growth_bytes;
                   });
@@ -2332,10 +2361,21 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
             auto& st = sym_stats[fn->symbol_id];
             const auto* sym = symbols.get(fn->symbol_id);
             const std::string sym_name = symbols.name(fn->symbol_id);
-            const int64_t net_self = sat_sub_i64(st.self_growth_bytes, st.self_released_bytes);
-            const bool is_crit = (st.self_growth_bytes >= config.mem_churn_critical_bytes);
+            const bool use_alloc = analysis.has_alloc && fn->has_alloc;
+            const int64_t net_self =
+                use_alloc ? fn->self_memory_bytes
+                          : sat_sub_i64(st.self_growth_bytes, st.self_released_bytes);
+            const uint64_t churn_bytes =
+                use_alloc ? fn->self_alloc_bytes
+                          : static_cast<uint64_t>(std::max<int64_t>(0, st.self_growth_bytes));
+            // Churn suppresses the per-function allocation finding. Preserve
+            // critical allocation thresholds when combining the two signals.
+            const bool is_crit =
+                churn_bytes >= static_cast<uint64_t>(config.mem_churn_critical_bytes) ||
+                (use_alloc && (fn->self_alloc_count >= config.mem_alloc_hotspot_count_critical ||
+                               fn->self_alloc_bytes >= config.mem_alloc_hotspot_critical_bytes));
             const double ratio =
-                static_cast<double>(st.self_growth_bytes) /
+                static_cast<double>(churn_bytes) /
                 static_cast<double>(config.mem_churn_critical_bytes);
             uint32_t score =
                 std::max<uint32_t>(30U, clamp_score(25.0 + std::min(1.0, ratio) * 50.0));
@@ -2343,26 +2383,13 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
                 score = 70;
             }
 
-            std::sort(st.nodes_by_growth.begin(),
-                      st.nodes_by_growth.end(),
-                      [&](uint32_t a, uint32_t b) {
-                          return analysis.nodes[a].self_memory_bytes >
-                                 analysis.nodes[b].self_memory_bytes;
-                      });
-            std::sort(st.nodes_by_release.begin(),
-                      st.nodes_by_release.end(),
-                      [&](uint32_t a, uint32_t b) {
-                          return analysis.nodes[a].self_memory_bytes <
-                                 analysis.nodes[b].self_memory_bytes;
-                      });
-
             Diagnostic d;
             d.rule_id = "mem.churn";
             d.group_key = "mem.churn:" + sym_name + "@" +
                           (sym ? sym->filename : "") + ":" + std::to_string(sym ? sym->line : 0);
             d.severity = is_crit ? DiagnosticSeverity::Critical : DiagnosticSeverity::Warning;
             d.category = DiagnosticCategory::Memory;
-            d.confidence = DiagnosticConfidence::Medium;
+            d.confidence = use_alloc ? DiagnosticConfidence::High : DiagnosticConfidence::Medium;
             d.impact_score = score;
             d.title = "High memory allocation churn: " + sym_name;
             if (sym != nullptr) {
@@ -2370,40 +2397,263 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
                 d.origin_line = sym->line;
                 d.origin_func = sym->name;
             }
-            d.description = sym_name + " had " + fmt_bytes(st.self_growth_bytes, true) +
-                            " observed self growth and " +
-                            fmt_bytes(-st.self_released_bytes, true) +
-                            " observed self release across " + std::to_string(fn->call_count) +
-                            " call(s) (net self: " + fmt_bytes(net_self, true) + ").";
+            if (use_alloc) {
+                std::sort(st.nodes_by_alloc.begin(),
+                          st.nodes_by_alloc.end(),
+                          [&](uint32_t a, uint32_t b) {
+                              return analysis.nodes[a].self_alloc_bytes >
+                                     analysis.nodes[b].self_alloc_bytes;
+                          });
+                d.description = sym_name + " allocated " +
+                                fmt_bytes(static_cast<int64_t>(fn->self_alloc_bytes)) + " (" +
+                                std::to_string(fn->self_alloc_count) + " allocs) and freed " +
+                                fmt_bytes(static_cast<int64_t>(fn->self_freed_bytes)) +
+                                " across " + std::to_string(fn->call_count) +
+                                " call(s) with near-zero retained delta (" +
+                                fmt_bytes(net_self, true) + ").";
+                d.evidence = {
+                    ev_str("symbol", sym_name),
+                    ev_num("self_alloc_bytes",
+                           fmt_bytes(static_cast<int64_t>(fn->self_alloc_bytes)),
+                           static_cast<int64_t>(fn->self_alloc_bytes),
+                           "bytes"),
+                    ev_num("self_freed_bytes",
+                           fmt_bytes(static_cast<int64_t>(fn->self_freed_bytes)),
+                           static_cast<int64_t>(fn->self_freed_bytes),
+                           "bytes"),
+                    ev_num("self_alloc_count",
+                           std::to_string(fn->self_alloc_count),
+                           static_cast<int64_t>(fn->self_alloc_count),
+                           "count"),
+                    ev_num("net_self_bytes", fmt_bytes(net_self, true), net_self, "bytes"),
+                    ev_num("call_count",
+                           std::to_string(fn->call_count),
+                           static_cast<int64_t>(fn->call_count),
+                           "count"),
+                };
+                for (uint32_t nid : st.nodes_by_alloc) {
+                    push_limited(d.related_nodes, nid, config.max_related_items);
+                }
+            } else {
+                std::sort(st.nodes_by_growth.begin(),
+                          st.nodes_by_growth.end(),
+                          [&](uint32_t a, uint32_t b) {
+                              return analysis.nodes[a].self_memory_bytes >
+                                     analysis.nodes[b].self_memory_bytes;
+                          });
+                std::sort(st.nodes_by_release.begin(),
+                          st.nodes_by_release.end(),
+                          [&](uint32_t a, uint32_t b) {
+                              return analysis.nodes[a].self_memory_bytes <
+                                     analysis.nodes[b].self_memory_bytes;
+                          });
+                d.description = sym_name + " had " + fmt_bytes(st.self_growth_bytes, true) +
+                                " observed self growth and " +
+                                fmt_bytes(-st.self_released_bytes, true) +
+                                " observed self release across " + std::to_string(fn->call_count) +
+                                " call(s) (net self: " + fmt_bytes(net_self, true) + ").";
+                d.evidence = {
+                    ev_str("symbol", sym_name),
+                    ev_num("self_growth_bytes",
+                           fmt_bytes(st.self_growth_bytes, true),
+                           st.self_growth_bytes,
+                           "bytes"),
+                    ev_num("self_released_bytes",
+                           fmt_bytes(-st.self_released_bytes, true),
+                           st.self_released_bytes,
+                           "bytes"),
+                    ev_num("net_self_bytes", fmt_bytes(net_self, true), net_self, "bytes"),
+                    ev_num("call_count",
+                           std::to_string(fn->call_count),
+                           static_cast<int64_t>(fn->call_count),
+                           "count"),
+                };
+                const size_t half_cap = std::max<size_t>(1, config.max_related_items / 2);
+                for (size_t k = 0; k < std::min(st.nodes_by_growth.size(), half_cap); ++k) {
+                    push_limited(d.related_nodes, st.nodes_by_growth[k], config.max_related_items);
+                }
+                for (size_t k = 0; k < std::min(st.nodes_by_release.size(), half_cap); ++k) {
+                    push_limited(d.related_nodes, st.nodes_by_release[k], config.max_related_items);
+                }
+            }
             d.recommendation =
                 "Reuse temporary buffers or avoid repeated large array/string copies inside loops "
                 "to reduce allocator and GC pressure.";
-            d.evidence = {
-                ev_str("symbol", sym_name),
-                ev_num("self_growth_bytes",
-                       fmt_bytes(st.self_growth_bytes, true),
-                       st.self_growth_bytes,
-                       "bytes"),
-                ev_num("self_released_bytes",
-                       fmt_bytes(-st.self_released_bytes, true),
-                       st.self_released_bytes,
-                       "bytes"),
-                ev_num("net_self_bytes", fmt_bytes(net_self, true), net_self, "bytes"),
-                ev_num("call_count",
-                       std::to_string(fn->call_count),
-                       static_cast<int64_t>(fn->call_count),
-                       "count"),
-            };
             d.related_symbols.push_back(fn->symbol_id);
-            const size_t half_cap = std::max<size_t>(1, config.max_related_items / 2);
-            for (size_t k = 0; k < std::min(st.nodes_by_growth.size(), half_cap); ++k) {
-                push_limited(d.related_nodes, st.nodes_by_growth[k], config.max_related_items);
-            }
-            for (size_t k = 0; k < std::min(st.nodes_by_release.size(), half_cap); ++k) {
-                push_limited(d.related_nodes, st.nodes_by_release[k], config.max_related_items);
-            }
+            emitted_mem_churn_syms.insert(fn->symbol_id);
             emit(std::move(d));
         }
+    }
+
+    // 6c. Allocator-level request & per-function hotspot rules (CK27)
+    if (analysis.has_alloc) {
+            if (analysis.has_total_alloc &&
+                (analysis.total_alloc_bytes >= config.mem_request_alloc_warn_bytes ||
+                 analysis.total_alloc_count >= config.mem_request_alloc_count_warn)) {
+                const bool is_crit =
+                    (analysis.total_alloc_bytes >= config.mem_request_alloc_critical_bytes) ||
+                    (analysis.total_alloc_count >= config.mem_request_alloc_count_critical);
+                const double byte_ratio =
+                    static_cast<double>(analysis.total_alloc_bytes) /
+                    static_cast<double>(config.mem_request_alloc_critical_bytes);
+                const double cnt_ratio =
+                    static_cast<double>(analysis.total_alloc_count) /
+                    static_cast<double>(config.mem_request_alloc_count_critical);
+                uint32_t score = std::max<uint32_t>(
+                    35U, clamp_score(30.0 + std::min(1.0, std::max(byte_ratio, cnt_ratio)) * 55.0));
+                if (is_crit && score < 70) {
+                    score = 70;
+                }
+
+                Diagnostic d;
+                d.rule_id = "mem.excessive_allocations";
+                d.group_key = "mem.excessive_allocations:request";
+                d.severity = is_crit ? DiagnosticSeverity::Critical : DiagnosticSeverity::Warning;
+                d.category = DiagnosticCategory::Memory;
+                d.confidence = DiagnosticConfidence::High;
+                d.impact_score = score;
+                d.title = "Excessive request allocations";
+                d.description =
+                    "Request allocated " +
+                    fmt_bytes(static_cast<int64_t>(analysis.total_alloc_bytes)) + " across " +
+                    std::to_string(analysis.total_alloc_count) + " ZendMM allocations";
+                if (analysis.has_total_net_memory) {
+                    d.description += " (" +
+                                     fmt_bytes(static_cast<int64_t>(analysis.total_freed_bytes)) +
+                                     " freed, " + fmt_bytes(analysis.total_net_memory_bytes, true) +
+                                     " net retained).";
+                } else {
+                    d.description += ".";
+                }
+                d.recommendation =
+                    "Inspect the Allocation Flame Graph (Alloc Bytes / Alloc Count) to locate "
+                    "hot temporary allocations, repeated array/string copies, or unnecessary "
+                    "object hydration inside loops.";
+                d.evidence = {
+                    ev_num("total_alloc_bytes",
+                           fmt_bytes(static_cast<int64_t>(analysis.total_alloc_bytes)),
+                           static_cast<int64_t>(analysis.total_alloc_bytes),
+                           "bytes"),
+                    ev_num("total_alloc_count",
+                           std::to_string(analysis.total_alloc_count),
+                           static_cast<int64_t>(analysis.total_alloc_count),
+                           "count"),
+                };
+                if (analysis.has_total_net_memory) {
+                    d.evidence.push_back(ev_num(
+                        "total_freed_bytes",
+                        fmt_bytes(static_cast<int64_t>(analysis.total_freed_bytes)),
+                        static_cast<int64_t>(analysis.total_freed_bytes),
+                        "bytes"));
+                }
+                emit(std::move(d));
+            }
+
+            std::vector<const FunctionSummary*> alloc_hotspots;
+            for (const auto& fn : analysis.hotspots) {
+                if (!fn.has_alloc || emitted_mem_churn_syms.contains(fn.symbol_id)) {
+                    continue;
+                }
+                const bool high_bytes = fn.self_alloc_bytes >= config.mem_alloc_hotspot_warn_bytes;
+                const bool high_count = fn.self_alloc_count >= config.mem_alloc_hotspot_count_warn;
+                if (!high_bytes && !high_count) {
+                    continue;
+                }
+                // Avoid duplicating a pure retained-growth mem.hotspot unless allocation count
+                // or churn volume is substantially higher than retained growth.
+                if (emitted_mem_hotspot_syms.contains(fn.symbol_id)) {
+                    const int64_t retained =
+                        std::max<int64_t>(0, sym_stats[fn.symbol_id].self_growth_bytes);
+                    if (!high_count &&
+                        fn.self_alloc_bytes < static_cast<uint64_t>(retained) * 2ULL) {
+                        continue;
+                    }
+                }
+                alloc_hotspots.push_back(&fn);
+            }
+            std::sort(alloc_hotspots.begin(),
+                      alloc_hotspots.end(),
+                      [](const FunctionSummary* a, const FunctionSummary* b) {
+                          if (a->self_alloc_bytes != b->self_alloc_bytes) {
+                              return a->self_alloc_bytes > b->self_alloc_bytes;
+                          }
+                          return a->self_alloc_count > b->self_alloc_count;
+                      });
+            for (size_t i = 0; i < std::min(alloc_hotspots.size(), config.max_mem_hotspots); ++i) {
+                const auto* fn = alloc_hotspots[i];
+                auto& st = sym_stats[fn->symbol_id];
+                const auto* sym = symbols.get(fn->symbol_id);
+                const std::string sym_name = symbols.name(fn->symbol_id);
+                const bool is_crit =
+                    (fn->self_alloc_bytes >= config.mem_alloc_hotspot_critical_bytes) ||
+                    (fn->self_alloc_count >= config.mem_alloc_hotspot_count_critical);
+                const double b_ratio =
+                    static_cast<double>(fn->self_alloc_bytes) /
+                    static_cast<double>(config.mem_alloc_hotspot_critical_bytes);
+                const double c_ratio =
+                    static_cast<double>(fn->self_alloc_count) /
+                    static_cast<double>(config.mem_alloc_hotspot_count_critical);
+                uint32_t score = std::max<uint32_t>(
+                    35U, clamp_score(30.0 + std::min(1.0, std::max(b_ratio, c_ratio)) * 55.0));
+                if (is_crit && score < 70) {
+                    score = 70;
+                }
+                std::sort(st.nodes_by_alloc.begin(),
+                          st.nodes_by_alloc.end(),
+                          [&](uint32_t a, uint32_t b) {
+                              return analysis.nodes[a].self_alloc_bytes >
+                                     analysis.nodes[b].self_alloc_bytes;
+                          });
+
+                Diagnostic d;
+                d.rule_id = "mem.alloc_hotspot";
+                d.group_key = "mem.alloc_hotspot:" + sym_name + "@" +
+                              (sym ? sym->filename : "") + ":" +
+                              std::to_string(sym ? sym->line : 0);
+                d.severity = is_crit ? DiagnosticSeverity::Critical : DiagnosticSeverity::Warning;
+                d.category = DiagnosticCategory::Memory;
+                d.confidence = DiagnosticConfidence::High;
+                d.impact_score = score;
+                d.title = "Allocation hotspot: " + sym_name;
+                if (sym != nullptr) {
+                    d.origin_file = sym->filename;
+                    d.origin_line = sym->line;
+                    d.origin_func = sym->name;
+                }
+                d.description = sym_name + " performed " +
+                                fmt_bytes(static_cast<int64_t>(fn->self_alloc_bytes)) +
+                                " of self allocations (" + std::to_string(fn->self_alloc_count) +
+                                " allocs, " +
+                                fmt_bytes(static_cast<int64_t>(fn->self_freed_bytes)) +
+                                " freed) across " + std::to_string(fn->call_count) + " call(s).";
+                d.recommendation =
+                    "Reduce per-iteration allocations (string concatenation, array rebuilding, or "
+                    "temporary DTOs) and consider streaming or reusing buffers.";
+                d.evidence = {
+                    ev_str("symbol", sym_name),
+                    ev_num("self_alloc_bytes",
+                           fmt_bytes(static_cast<int64_t>(fn->self_alloc_bytes)),
+                           static_cast<int64_t>(fn->self_alloc_bytes),
+                           "bytes"),
+                    ev_num("self_alloc_count",
+                           std::to_string(fn->self_alloc_count),
+                           static_cast<int64_t>(fn->self_alloc_count),
+                           "count"),
+                    ev_num("self_freed_bytes",
+                           fmt_bytes(static_cast<int64_t>(fn->self_freed_bytes)),
+                           static_cast<int64_t>(fn->self_freed_bytes),
+                           "bytes"),
+                    ev_num("call_count",
+                           std::to_string(fn->call_count),
+                           static_cast<int64_t>(fn->call_count),
+                           "count"),
+                };
+                d.related_symbols.push_back(fn->symbol_id);
+                for (uint32_t nid : st.nodes_by_alloc) {
+                    push_limited(d.related_nodes, nid, config.max_related_items);
+                }
+                emit(std::move(d));
+            }
     }
 
     // ------------------------------------------------------------------

@@ -53,6 +53,20 @@ struct FunctionDiffRow {
     int64_t target_self_memory_bytes = 0;
     int64_t delta_self_memory_bytes = 0;
 
+    bool has_alloc = false;
+    uint64_t base_alloc_bytes = 0;
+    uint64_t target_alloc_bytes = 0;
+    int64_t delta_alloc_bytes = 0;
+    uint64_t base_self_alloc_bytes = 0;
+    uint64_t target_self_alloc_bytes = 0;
+    int64_t delta_self_alloc_bytes = 0;
+    uint64_t base_alloc_count = 0;
+    uint64_t target_alloc_count = 0;
+    int64_t delta_alloc_count = 0;
+    uint64_t base_self_alloc_count = 0;
+    uint64_t target_self_alloc_count = 0;
+    int64_t delta_self_alloc_count = 0;
+
     bool base_incomplete = false;
     bool target_incomplete = false;
     DiffStatus status = DiffStatus::Unchanged;
@@ -251,6 +265,12 @@ struct CompareResult {
     bool base_has_total_net_memory = false;
     bool target_has_total_net_memory = false;
     bool total_net_memory_comparable = false;
+    bool base_has_alloc = false;
+    bool target_has_alloc = false;
+    bool alloc_comparable = false;
+    bool base_has_total_alloc = false;
+    bool target_has_total_alloc = false;
+    bool total_alloc_comparable = false;
     bool mode_mismatch = false;
     uint8_t base_mode = 0;
     uint8_t target_mode = 0;
@@ -260,6 +280,15 @@ struct CompareResult {
     int64_t base_net_memory_bytes = 0;
     int64_t target_net_memory_bytes = 0;
     int64_t delta_net_memory_bytes = 0;
+    uint64_t base_alloc_bytes = 0;
+    uint64_t target_alloc_bytes = 0;
+    int64_t delta_alloc_bytes = 0;
+    uint64_t base_alloc_count = 0;
+    uint64_t target_alloc_count = 0;
+    int64_t delta_alloc_count = 0;
+    uint64_t base_freed_bytes = 0;
+    uint64_t target_freed_bytes = 0;
+    int64_t delta_freed_bytes = 0;
     int64_t delta_total_calls = 0;
     int64_t delta_total_queries = 0;
     int64_t delta_total_query_ns = 0;

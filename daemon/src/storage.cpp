@@ -850,13 +850,7 @@ std::vector<int64_t> Storage::insert_traces_batch(const std::vector<PendingTrace
             }
         }
 
-        uint8_t stored_flags = static_cast<uint8_t>(
-            trace.header.flags &
-            static_cast<uint8_t>(~static_cast<uint8_t>(inspector::TraceFlags::HasMemory)));
-        if (analysis.has_memory) {
-            stored_flags = static_cast<uint8_t>(
-                stored_flags | static_cast<uint8_t>(inspector::TraceFlags::HasMemory));
-        }
+        const uint8_t stored_flags = summary_flags(trace.header.flags, analysis);
 
         const std::string endpoint = normalize_trace_endpoint(trace.method, trace.uri);
 
@@ -1202,7 +1196,9 @@ DaemonRat exact_ratio_pct_u64(uint64_t part, uint64_t total) noexcept {
 }
 
 bool summary_rule_needs_blob(std::string_view metric, bool any_error_count) noexcept {
-    if (metric.starts_with("net_memory") || metric.starts_with("http_wall") ||
+    if (metric.starts_with("net_memory") || metric.starts_with("alloc_bytes") ||
+        metric.starts_with("alloc_count") || metric.starts_with("freed_bytes") ||
+        metric.starts_with("http_wall") ||
         metric == "redis_hit_rate" || metric == "redis_n_plus_one" ||
         metric == "duplicate_queries" || metric == "critical_insights" ||
         metric == "warning_insights" || metric == "max_impact") {

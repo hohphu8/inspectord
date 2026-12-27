@@ -52,7 +52,8 @@ bool serialize_trace(const TraceHeader& header_in,
                      std::span<const ErrorRecord> errors,
                      std::span<const RedisRecord> redis_commands,
                      uint32_t trigger_flags,
-                     const TraceContext* trace_context) noexcept {
+                     const TraceContext* trace_context,
+                     std::span<const AllocSample> alloc_samples) noexcept {
     try {
         const size_t method_len = std::min(method.size(), kMaxStringLen);
         const size_t uri_len = std::min(uri.size(), kMaxStringLen);
@@ -69,8 +70,12 @@ bool serialize_trace(const TraceHeader& header_in,
         if (!memory_samples.empty() && memory_samples.size() != events.size()) {
             return false;
         }
+        if (!alloc_samples.empty() && alloc_samples.size() != events.size()) {
+            return false;
+        }
 
         const bool has_memory = !memory_samples.empty();
+        const bool has_alloc = !alloc_samples.empty();
 
         TraceHeader header = header_in;
         std::memcpy(header.magic, kTraceMagic, sizeof(kTraceMagic));
@@ -81,6 +86,13 @@ bool serialize_trace(const TraceHeader& header_in,
         } else {
             header.flags = static_cast<uint8_t>(
                 header.flags & static_cast<uint8_t>(~static_cast<uint8_t>(TraceFlags::HasMemory)));
+        }
+        if (has_alloc) {
+            header.flags = static_cast<uint8_t>(header.flags |
+                                                static_cast<uint8_t>(TraceFlags::HasAlloc));
+        } else {
+            header.flags = static_cast<uint8_t>(
+                header.flags & static_cast<uint8_t>(~static_cast<uint8_t>(TraceFlags::HasAlloc)));
         }
         header.symbol_count = static_cast<uint32_t>(sym_list.size());
         header.event_count = static_cast<uint32_t>(events.size());
@@ -147,6 +159,9 @@ bool serialize_trace(const TraceHeader& header_in,
             any_http_child_span ? static_cast<uint32_t>(http_requests.size()) : 0U;
         total_size += sizeof(TraceContextRecordHeader) + svc_len +
                       static_cast<size_t>(http_span_id_count) * sizeof(uint64_t);
+        if (has_alloc) {
+            total_size += alloc_samples.size() * sizeof(AllocSample);
+        }
 
         out.clear();
         out.reserve(total_size);
@@ -330,6 +345,9 @@ bool serialize_trace(const TraceHeader& header_in,
                 append_bytes(out, &h.child_span_id, sizeof(h.child_span_id));
             }
         }
+        if (has_alloc) {
+            append_bytes(out, alloc_samples.data(), alloc_samples.size() * sizeof(AllocSample));
+        }
 
         return true;
     } catch (...) {
@@ -357,6 +375,7 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
             header.version != kTraceFormatVersionV5 &&
             header.version != kTraceFormatVersionV6 &&
             header.version != kTraceFormatVersionV7 &&
+            header.version != kTraceFormatVersionV8 &&
             header.version != kTraceFormatVersion) {
             return false;
         }
@@ -669,7 +688,7 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
         }
 
         TraceContext trace_context{};
-        if (header.version >= kTraceFormatVersion) {
+        if (header.version >= kTraceFormatVersionV8) {
             TraceContextRecordHeader tcrec{};
             if (bytes.size() - pos < sizeof(tcrec)) {
                 return false;
@@ -704,6 +723,27 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
             trace_context.service_name = sanitize_service_name(trace_context.service_name);
         }
 
+        std::vector<AllocSample> alloc_samples;
+        const bool has_alloc =
+            (header.version >= kTraceFormatVersion) &&
+            ((header.flags & static_cast<uint8_t>(TraceFlags::HasAlloc)) != 0);
+        if (has_alloc) {
+            if (static_cast<size_t>(header.event_count) >
+                std::numeric_limits<size_t>::max() / sizeof(AllocSample)) {
+                return false;
+            }
+            const size_t alloc_bytes_len =
+                static_cast<size_t>(header.event_count) * sizeof(AllocSample);
+            if (bytes.size() - pos < alloc_bytes_len) {
+                return false;
+            }
+            alloc_samples.resize(header.event_count);
+            if (alloc_bytes_len > 0) {
+                std::memcpy(alloc_samples.data(), bytes.data() + pos, alloc_bytes_len);
+                pos += alloc_bytes_len;
+            }
+        }
+
         if (pos != bytes.size()) {
             return false;
         }
@@ -716,6 +756,7 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
         out.queries = std::move(queries);
         out.http_requests = std::move(http_requests);
         out.memory_samples = std::move(memory_samples);
+        out.alloc_samples = std::move(alloc_samples);
         out.errors = std::move(errors);
         out.redis_commands = std::move(redis_commands);
         out.trigger_flags = trigger_flags;
@@ -738,7 +779,8 @@ bool write_trace_file(std::string_view path,
                       std::span<const ErrorRecord> errors,
                       std::span<const RedisRecord> redis_commands,
                       uint32_t trigger_flags,
-                      const TraceContext* trace_context) noexcept {
+                      const TraceContext* trace_context,
+                      std::span<const AllocSample> alloc_samples) noexcept {
     if (path.empty()) {
         return false;
     }
@@ -756,7 +798,8 @@ bool write_trace_file(std::string_view path,
                          errors,
                          redis_commands,
                          trigger_flags,
-                         trace_context)) {
+                         trace_context,
+                         alloc_samples)) {
         return false;
     }
 

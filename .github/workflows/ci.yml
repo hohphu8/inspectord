@@ -95,6 +95,37 @@ jobs:
           ./bin/inspector-doctor --php php${{ matrix.php }} --no-daemon --json
           PHP=php${{ matrix.php }} ./examples/demo/run-local.sh --smoke
 
+      - name: Run CK26 performance budget gate smoke and publish summary
+        if: matrix.php == '8.4'
+        shell: bash
+        run: |
+          TMP_GATE="$(mktemp -d)"
+          trap 'rm -rf "$TMP_GATE"' EXIT
+          mkdir -p "$TMP_GATE/base" "$TMP_GATE/pr"
+          cat > "$TMP_GATE/app.php" <<'PHP'
+          <?php
+          $pdo = new PDO('sqlite::memory:');
+          $pdo->exec('CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)');
+          $pdo->exec("INSERT INTO items (name) VALUES ('a'), ('b'), ('c')");
+          $pdo->query('SELECT id, name FROM items')->fetchAll(PDO::FETCH_ASSOC);
+          PHP
+          for i in 1 2 3; do
+            php8.4 -d extension="$PWD/ext/modules/inspector.so" \
+              -d inspector.enabled=1 -d inspector.memory_enabled=1 \
+              -d inspector.trace_dir="$TMP_GATE/base" "$TMP_GATE/app.php"
+            php8.4 -d extension="$PWD/ext/modules/inspector.so" \
+              -d inspector.enabled=1 -d inspector.memory_enabled=1 \
+              -d inspector.trace_dir="$TMP_GATE/pr" "$TMP_GATE/app.php"
+          done
+          ./build/cli/inspector-dump "$TMP_GATE/base" --compare "$TMP_GATE/pr" \
+            --warmup 1 \
+            --assert 'uncaught_errors == 0' \
+            --assert 'new_n_plus_one == 0' \
+            --assert 'new_sql_errors == 0' \
+            --assert 'queries.max >= 1' \
+            --assert 'duration.p95.regression_pct <= 50%, min_delta=20ms' \
+            --format markdown | tee -a "$GITHUB_STEP_SUMMARY"
+
   docker-demo:
     name: Docker Compose 3-Service Demo
     runs-on: ubuntu-24.04

@@ -1,0 +1,41 @@
+# Example inspectord route performance budgets for the 3-service demo.
+# Use with:
+#   inspectord --budgets examples/demo/.inspector.yml
+#   inspector-dump ./traces/base/ --compare ./traces/pr/ --config examples/demo/.inspector.yml --format markdown
+
+version: 1
+
+defaults:
+  warmup: 0
+  min_samples: 1
+  max_uncaught_errors: 0
+  assertions:
+    - "sql_errors == 0"
+  compare:
+    - "new_n_plus_one == 0"
+    - "new_sql_errors == 0"
+    - "new_http_errors == 0"
+
+routes:
+  "GET /orders":
+    p95_duration: 50ms
+    max_queries: 5
+    max_n_plus_one: 0
+    max_peak_memory: 32MiB
+    compare:
+      - "duration.p95.regression_pct <= 15%, min_delta=5ms"
+      - "peak_memory.p95.delta <= 4MiB"
+
+  "GET /checkout":
+    p95_duration: 200ms
+    max_http_errors: 0
+    max_n_plus_one: 0
+    compare:
+      - "duration.p95.regression_pct <= 15%, min_delta=10ms"
+
+  "GET /memory":
+    max_peak_memory: 8MiB
+
+  "GET /errors":
+    max_errors: 0
+    max_error_rate: 0%

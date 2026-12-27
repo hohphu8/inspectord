@@ -1,0 +1,76 @@
+# Example GitHub Actions Performance Regression Gate using inspectord (CK26).
+# Copy to .github/workflows/perf-gate.yml in your PHP/Laravel repository and
+# commit .inspector.yml plus a deterministic scripts/perf-smoke.php on both branches.
+# Use defaults for CLI scripts. For HTTP route budgets, capture actual HTTP requests.
+# Add project setup (dependencies, database, etc.) before the capture loop as needed.
+
+name: Performance Gate
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  perf-gate:
+    name: inspectord Performance Regression Gate
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v7
+        with:
+          path: pr
+
+      - name: Checkout base branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+
+      - name: Checkout inspectord
+        uses: actions/checkout@v7
+        with:
+          repository: hohphu8/inspectord
+          ref: main
+          path: profiler
+
+      - name: Build inspector-dump and PHP extension
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build autoconf libsqlite3-dev php-cli php-dev php-sqlite3
+          make -C profiler all PHP=php PHPIZE=phpize PHP_CONFIG=php-config
+          echo "$PWD/profiler/build/cli" >> "$GITHUB_PATH"
+
+      - name: Capture both revisions at the same absolute script path
+        shell: bash
+        run: |
+          root=$PWD
+          for side in base pr; do
+            mkdir -p "$root/traces/$side"
+            mv "$root/$side" "$root/workload"
+            (
+              cd "$root/workload"
+              test -f scripts/perf-smoke.php
+              for i in {1..10}; do
+                php -d extension="$root/profiler/ext/modules/inspector.so" \
+                  -d inspector.enabled=1 -d inspector.memory_enabled=1 \
+                  -d inspector.socket= -d inspector.trace_dir="$root/traces/$side" \
+                  scripts/perf-smoke.php
+              done
+            )
+            mv "$root/workload" "$root/$side"
+          done
+
+      - name: Evaluate route budgets and publish PR step summary
+        shell: bash
+        run: |
+          set +e
+          inspector-dump traces/base --compare traces/pr \
+            --config pr/.inspector.yml \
+            --format markdown | tee perf-report.md >> "$GITHUB_STEP_SUMMARY"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "inspector-dump exit code: $rc (0=PASS, 1=FAIL, 2=INCONCLUSIVE, 3=CONFIG/IO ERROR)"
+          exit "$rc"

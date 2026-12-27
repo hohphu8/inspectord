@@ -57,11 +57,17 @@ foreach (["curl", "pdo_sqlite"] as $module) {
 DEMO_DB_DIR="$DB_DIR" "$PHP_BIN" -d inspector.enabled=0 "$SCRIPT_DIR/catalog/index.php" --seed-db
 DEMO_DB_DIR="$DB_DIR" "$PHP_BIN" -d inspector.enabled=0 "$SCRIPT_DIR/gateway/index.php" --seed-db
 
+BUDGET_ARGS=()
+if [[ -f "${SCRIPT_DIR}/.inspector.yml" ]]; then
+    BUDGET_ARGS=(--budgets "${SCRIPT_DIR}/.inspector.yml")
+fi
+
 "$DAEMON_BIN" \
     --socket "$SOCK_PATH" \
     --db "$DB_PATH" \
     --http "127.0.0.1:${UI_PORT}" \
     --ui-dir "$UI_DIR" \
+    "${BUDGET_ARGS[@]}" \
     >"${TMP_DIR}/inspectord.log" 2>&1 &
 PIDS+=($!)
 

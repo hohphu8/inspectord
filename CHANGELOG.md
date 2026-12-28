@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-28
+
+### Added
+
+- **CK28 (OpenTelemetry OTLP/HTTP JSON Export & Live Asynchronous Bridge)**:
+  - **Zero-dependency OTLP/HTTP JSON exporter (`core/include/inspector/otel_exporter.hpp`, `core/src/otel_exporter.cpp`)**: exports `.itrace` v1-v9 traces to standard OpenTelemetry `ExportTraceServiceRequest` JSON (`{"resourceSpans":[...]}`) compatible with OpenTelemetry Collector, Jaeger, Grafana Tempo, Honeycomb, Datadog, and Aspire Dashboard without protobuf, gRPC, or libcurl dependencies and with zero PHP request hot-path overhead.
+  - **W3C Distributed Stitching, Fiber Accuracy, and Privacy**: preserves W3C `traceId`, `flags` (including sampled bit), and `http.child_span_id` -> downstream `parentSpanId` stitching; namespaces synthetic child span IDs per request via `root_span_id` to guarantee uniqueness across sibling services; resolves SQL/HTTP active Fiber ownership from `FiberSwitch` events; strips URL query/fragment from `url.path`; fingerprints SQL in `db.query.text` by default (omitting ambiguous dialect quoting unless raw SQL is requested); deduplicates resource attributes; and supports incremental streaming via `OtelJsonBatch`.
+  - **CLI & Daemon On-Demand OTLP Export (`cli/inspector_dump.cpp`, `daemon/src/http_server.cpp`, `ui/`)**: added `inspector-dump --otel <out.json|->` (`--otel-service`, `--otel-no-php-spans`, `--otel-min-span`, `--otel-max-php-spans`, `--otel-raw-sql`), `GET /api/traces/{id}/otlp`, `GET /api/distributed/{trace_id}/otlp` (incremental `OtelJsonBatch` encoding with `409 Conflict` guard on >512 requests or concurrent changes), and `Export OTLP JSON` buttons in the Web UI detail header and Distributed tab.
+  - **Live Asynchronous OTLP/HTTP Bridge (`daemon/include/inspectord/otlp_bridge.hpp`, `daemon/src/otlp_bridge.cpp`, `daemon/src/main.cpp`)**: added `--otlp-endpoint`, `--otlp-header`, `--otlp-service`, `--otlp-timeout`, `--otlp-batch-size`, `--otlp-flush-interval`, `--otlp-queue-size`, `--otlp-no-php-spans`, `--otlp-min-span`, `--otlp-max-php-spans`, `--otlp-raw-sql`, plus `OTEL_EXPORTER_OTLP_*` / `OTEL_SERVICE_NAME` environment variable support. Features fail-open bounded queue (item + capacity-accounted 32 MiB cap), zero-idle-CPU coalesced batching, non-blocking IPv4/IPv6 HTTP/1.1 + deadline-bounded DNS lookup, `Retry-After` & exponential backoff for `429`/`502`/`503`/`504`, shared shutdown drain deadline, OTLP `partialSuccess.rejectedSpans` receipt parsing (no retry on partial acceptance), secret-safe `/api/health` telemetry, Web UI live `OTLP` badge, `docker-compose.otel.yml` Jaeger overlay, PHPT tests `038`-`039`, and `docs/ck28.md`.
+
 ## [0.5.0] - 2026-12-27
 
 ### Added
@@ -145,7 +155,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - PHP 8.4 NTS extension (`inspector.so`) with `always_on`, `deep`, and `observer_only` modes.
   - `.itrace` codec, atomic file sink, `TraceAnalyzer` (`wall`, `active`, `suspended`, `observed_self`, `unobserved`), `inspector-dump` CLI, and overhead benchmarks.
 
-[Unreleased]: https://github.com/hohphu8/inspectord/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/hohphu8/inspectord/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/hohphu8/inspectord/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/hohphu8/inspectord/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/hohphu8/inspectord/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/hohphu8/inspectord/compare/v0.3.0...v0.3.1

@@ -7,6 +7,7 @@ add_library(inspector_core STATIC
     src/diagnosis.cpp
     src/error_analyzer.cpp
     src/http_analyzer.cpp
+    src/otel_exporter.cpp
     src/redis_analyzer.cpp
     src/runtime.cpp
     src/socket_transport.cpp
@@ -20,6 +21,11 @@ add_library(inspector_core STATIC
 target_include_directories(inspector_core
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_compile_definitions(inspector_core
+    PRIVATE
+        INSPECTOR_VERSION_STR="${PROJECT_VERSION}"
 )
 
 set_target_properties(inspector_core PROPERTIES

@@ -24,6 +24,7 @@
 #include "inspector/diagnosis.hpp"
 #include "inspector/event.hpp"
 #include "inspector/json.hpp"
+#include "inspector/otel_exporter.hpp"
 #include "inspector/trace_context.hpp"
 #include "inspector/trace_format.hpp"
 #include "inspector/trigger.hpp"
@@ -390,6 +391,70 @@ std::string get_query_param(std::string_view query, std::string_view key) {
         pos = (amp < query.size()) ? (amp + 1) : query.size();
     }
     return {};
+}
+
+bool parse_query_bool_opt(std::string_view raw, bool& out) noexcept {
+    if (raw == "1" || raw == "true") {
+        out = true;
+        return true;
+    }
+    if (raw == "0" || raw == "false") {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+bool parse_otlp_query_options(std::string_view query,
+                              bool single_trace,
+                              inspector::OtelExportOptions& opts,
+                              std::string& error_out) {
+    const std::string php_s = get_query_param(query, "php_spans");
+    if (!php_s.empty()) {
+        if (!parse_query_bool_opt(php_s, opts.include_php_spans)) {
+            error_out = "invalid php_spans parameter (expected 0, 1, true, or false)";
+            return false;
+        }
+    }
+
+    const std::string raw_sql_s = get_query_param(query, "raw_sql");
+    if (!raw_sql_s.empty()) {
+        if (!parse_query_bool_opt(raw_sql_s, opts.include_raw_sql)) {
+            error_out = "invalid raw_sql parameter (expected 0, 1, true, or false)";
+            return false;
+        }
+    }
+
+    const std::string min_us_s = get_query_param(query, "min_span_us");
+    if (!min_us_s.empty()) {
+        uint64_t us = 0;
+        const auto [ptr, ec] = std::from_chars(min_us_s.data(), min_us_s.data() + min_us_s.size(), us);
+        if (ec != std::errc{} || ptr != min_us_s.data() + min_us_s.size() ||
+            us > std::numeric_limits<uint64_t>::max() / 1000ULL) {
+            error_out = "invalid min_span_us parameter (expected non-negative integer)";
+            return false;
+        }
+        opts.min_php_span_ns = us * 1000ULL;
+    }
+
+    const std::string max_php_s = get_query_param(query, "max_php_spans");
+    if (!max_php_s.empty()) {
+        uint32_t cap = 0;
+        const auto [ptr, ec] =
+            std::from_chars(max_php_s.data(), max_php_s.data() + max_php_s.size(), cap);
+        if (ec != std::errc{} || ptr != max_php_s.data() + max_php_s.size()) {
+            error_out = "invalid max_php_spans parameter (expected non-negative integer)";
+            return false;
+        }
+        opts.max_php_spans = cap;
+    }
+
+    const std::string svc_s = get_query_param(query, "service");
+    if (!svc_s.empty()) {
+        opts.service_name = svc_s;
+        opts.override_service_name = single_trace;
+    }
+    return true;
 }
 
 bool send_all(int fd, const char* data, size_t len) noexcept {
@@ -3108,7 +3173,19 @@ void HttpServer::handle_http_client(int fd) {
     }
 
     if (method == "GET" && path.starts_with("/api/distributed/")) {
-        const std::string_view tid_part = path.substr(17);
+        const std::string_view rest = path.substr(17);
+        const size_t slash = rest.find('/');
+        const std::string_view tid_part =
+            (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
+        const std::string_view sub_part =
+            (slash == std::string_view::npos) ? std::string_view{} : rest.substr(slash);
+
+        if (!sub_part.empty() && sub_part != "/otlp") {
+            send_http_response(fd, 404, "Not Found", "application/json", "{\"error\":\"not found\"}");
+            ::close(fd);
+            return;
+        }
+
         uint64_t tid_hi = 0;
         uint64_t tid_lo = 0;
         if (!inspector::parse_trace_id_hex(tid_part, tid_hi, tid_lo)) {
@@ -3120,6 +3197,21 @@ void HttpServer::handle_http_client(int fd) {
             ::close(fd);
             return;
         }
+
+        inspector::OtelExportOptions otel_opts;
+        if (sub_part == "/otlp") {
+            std::string qerr;
+            if (!parse_otlp_query_options(query, false, otel_opts, qerr)) {
+                send_http_response(fd,
+                                   400,
+                                   "Bad Request",
+                                   "application/json",
+                                   std::string("{\"error\":\"") + json_escape(qerr) + "\"}");
+                ::close(fd);
+                return;
+            }
+        }
+
         const DistributedTraceResult dist = storage_.get_distributed_trace(tid_part);
         if (!dist.ok) {
             send_http_response(fd,
@@ -3139,6 +3231,41 @@ void HttpServer::handle_http_client(int fd) {
             ::close(fd);
             return;
         }
+
+        if (sub_part == "/otlp") {
+            if (dist.truncated) {
+                send_http_response(fd, 409, "Conflict", "application/json",
+                                   R"({"error":"distributed trace exceeds the 512 request export limit"})");
+                ::close(fd);
+                return;
+            }
+            inspector::OtelJsonBatch batch;
+            for (const auto& sp : dist.spans) {
+                std::vector<uint8_t> raw;
+                inspector::TraceData tr;
+                if (!storage_.get_trace_blob(sp.summary.id, raw)) {
+                    send_http_response(fd, 409, "Conflict", "application/json",
+                                       R"({"error":"distributed trace changed during export"})");
+                    ::close(fd);
+                    return;
+                }
+                if (!inspector::deserialize_trace(raw, tr)) {
+                    send_http_response(fd, 500, "Internal Server Error", "application/json",
+                                       R"({"error":"cannot decode distributed trace member"})");
+                    ::close(fd);
+                    return;
+                }
+                batch.append(tr, inspector::analyze_trace(tr), otel_opts);
+            }
+            const std::string body = std::move(batch).finish();
+            std::string disp = "Content-Disposition: attachment; filename=\"distributed-";
+            disp.append(tid_part);
+            disp.append("-otlp.json\"\r\n");
+            send_http_response(fd, 200, "OK", "application/json", body, disp.c_str());
+            ::close(fd);
+            return;
+        }
+
         const std::string body = build_distributed_json(dist);
         send_http_response(fd, 200, "OK", "application/json", body);
         ::close(fd);
@@ -3164,12 +3291,26 @@ void HttpServer::handle_http_client(int fd) {
             ::close(fd);
             return;
         }
-        const bool valid_sub =
-            sub_part.empty() || sub_part == "/chrome-trace" || sub_part == "/diagnosis";
+        const bool valid_sub = sub_part.empty() || sub_part == "/chrome-trace" ||
+                               sub_part == "/diagnosis" || sub_part == "/otlp";
         if (!valid_sub) {
             send_http_response(fd, 404, "Not Found", "application/json", "{\"error\":\"not found\"}");
             ::close(fd);
             return;
+        }
+
+        inspector::OtelExportOptions otel_opts;
+        if (sub_part == "/otlp") {
+            std::string qerr;
+            if (!parse_otlp_query_options(query, true, otel_opts, qerr)) {
+                send_http_response(fd,
+                                   400,
+                                   "Bad Request",
+                                   "application/json",
+                                   std::string("{\"error\":\"") + json_escape(qerr) + "\"}");
+                ::close(fd);
+                return;
+            }
         }
 
         StoredTraceSummary summary;
@@ -3212,6 +3353,19 @@ void HttpServer::handle_http_client(int fd) {
             std::snprintf(disp,
                           sizeof(disp),
                           "Content-Disposition: attachment; filename=\"trace-%" PRId64 ".json\"\r\n",
+                          trace_id);
+            send_http_response(fd, 200, "OK", "application/json", body, disp);
+            ::close(fd);
+            return;
+        }
+        if (sub_part == "/otlp") {
+            const std::string body =
+                inspector::export_trace_to_otlp_json(trace, analysis, otel_opts);
+            char disp[128];
+            std::snprintf(disp,
+                          sizeof(disp),
+                          "Content-Disposition: attachment; filename=\"trace-%" PRId64
+                          "-otlp.json\"\r\n",
                           trace_id);
             send_http_response(fd, 200, "OK", "application/json", body, disp);
             ::close(fd);

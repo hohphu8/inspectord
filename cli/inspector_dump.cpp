@@ -15,6 +15,7 @@
 #include "inspector/diagnosis.hpp"
 #include "inspector/event.hpp"
 #include "inspector/json.hpp"
+#include "inspector/otel_exporter.hpp"
 #include "inspector/trace_format.hpp"
 #include "inspector/trigger.hpp"
 
@@ -1428,7 +1429,7 @@ void print_redis(const inspector::TraceData& data, const inspector::AnalysisResu
 void print_usage(FILE* stream, const char* prog) {
     std::fprintf(
         stream,
-        "Usage: %s <trace.itrace|trace_dir> [--summary] [--tree] [--hotspots] [--sort-mem] [--sort-alloc] [--queries] [--http] [--errors] [--redis] [--insights] [--json] [--events] [--chrome-trace <out.json>] [--compare <target.itrace|target_dir>] [--assert <expr>]... [--config <budgets.yml>] [--warmup <N>] [--route <pattern>] [--format text|json|markdown] [--allow-inconclusive] [--allow-endpoint-mismatch]\n",
+        "Usage: %s <trace.itrace|trace_dir> [--summary] [--tree] [--hotspots] [--sort-mem] [--sort-alloc] [--queries] [--http] [--errors] [--redis] [--insights] [--json] [--events] [--chrome-trace <out.json>] [--otel <out.json|->] [--otel-service <name>] [--otel-no-php-spans] [--otel-min-span <dur>] [--otel-max-php-spans <N>] [--otel-raw-sql] [--compare <target.itrace|target_dir>] [--assert <expr>]... [--config <budgets.yml>] [--warmup <N>] [--route <pattern>] [--format text|json|markdown] [--allow-inconclusive] [--allow-endpoint-mismatch]\n",
         prog);
 }
 
@@ -1437,10 +1438,66 @@ bool is_known_option(std::string_view arg) noexcept {
            arg == "--sort-alloc" ||
            arg == "--queries" || arg == "--http" || arg == "--errors" || arg == "--redis" ||
            arg == "--insights" || arg == "--json" || arg == "--events" || arg == "--chrome-trace" ||
+           arg == "--otel" || arg == "--otel-service" || arg == "--otel-no-php-spans" ||
+           arg == "--otel-min-span" || arg == "--otel-max-php-spans" || arg == "--otel-raw-sql" ||
            arg == "--compare" || arg == "--assert" || arg == "--config" || arg == "--budgets" ||
            arg == "--warmup" || arg == "--route" || arg == "--format" ||
            arg == "--allow-inconclusive" || arg == "--allow-endpoint-mismatch" ||
            arg == "--help" || arg == "-h";
+}
+
+bool parse_duration_ns_opt(std::string_view s, uint64_t& out) noexcept {
+    if (s.empty()) {
+        return false;
+    }
+    size_t num_end = 0;
+    while (num_end < s.size() && s[num_end] >= '0' && s[num_end] <= '9') {
+        ++num_end;
+    }
+    if (num_end == 0) {
+        return false;
+    }
+    uint64_t v = 0;
+    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + num_end, v);
+    if (ec != std::errc{} || ptr != s.data() + num_end) {
+        return false;
+    }
+    const std::string_view unit = s.substr(num_end);
+    uint64_t mult = 1;
+    if (unit.empty()) {
+        if (v != 0) {
+            return false;
+        }
+        out = 0;
+        return true;
+    } else if (unit == "ns") {
+        mult = 1ULL;
+    } else if (unit == "us") {
+        mult = 1'000ULL;
+    } else if (unit == "ms") {
+        mult = 1'000'000ULL;
+    } else if (unit == "s") {
+        mult = 1'000'000'000ULL;
+    } else {
+        return false;
+    }
+    if (v > std::numeric_limits<uint64_t>::max() / mult) {
+        return false;
+    }
+    out = v * mult;
+    return true;
+}
+
+bool write_text_file(const char* out_path, std::string_view content) {
+    FILE* fp = std::fopen(out_path, "wb");
+    if (fp == nullptr) {
+        return false;
+    }
+    const bool wrote = content.empty() ||
+                       std::fwrite(content.data(), 1, content.size(), fp) == content.size();
+    const bool flushed = wrote && (std::fflush(fp) == 0) && !std::ferror(fp);
+    const bool closed = (std::fclose(fp) == 0);
+    return flushed && closed;
 }
 
 bool parse_nonneg_u32(std::string_view s, uint32_t& out) noexcept {
@@ -1514,6 +1571,9 @@ int main(int argc, char** argv) {
     bool has_warmup = false;
     uint32_t warmup_val = 0;
     const char* chrome_trace_path = nullptr;
+    const char* otel_out_path = nullptr;
+    inspector::OtelExportOptions otel_opts;
+    bool has_otel_tuning = false;
     const char* compare_path = nullptr;
     const char* config_path = nullptr;
     const char* route_filter = nullptr;
@@ -1558,6 +1618,57 @@ int main(int argc, char** argv) {
                 return cli_err_code;
             }
             chrome_trace_path = argv[++i];
+        } else if (arg == "--otel") {
+            if (otel_out_path != nullptr) {
+                std::fprintf(stderr, "Error: --otel may only be specified once\n");
+                return cli_err_code;
+            }
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || is_known_option(argv[i + 1])) {
+                std::fprintf(stderr, "Error: --otel requires an output file path (or '-' for stdout)\n");
+                return cli_err_code;
+            }
+            otel_out_path = argv[++i];
+        } else if (arg == "--otel-service") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || is_known_option(argv[i + 1])) {
+                std::fprintf(stderr, "Error: --otel-service requires a service name\n");
+                return cli_err_code;
+            }
+            otel_opts.service_name = argv[++i];
+            otel_opts.override_service_name = true;
+            has_otel_tuning = true;
+        } else if (arg == "--otel-no-php-spans") {
+            otel_opts.include_php_spans = false;
+            has_otel_tuning = true;
+        } else if (arg == "--otel-min-span") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || is_known_option(argv[i + 1])) {
+                std::fprintf(stderr, "Error: --otel-min-span requires a duration (e.g. 0, 100us, 1ms)\n");
+                return cli_err_code;
+            }
+            uint64_t ns = 0;
+            if (!parse_duration_ns_opt(argv[i + 1], ns)) {
+                std::fprintf(stderr, "Error: invalid --otel-min-span '%s' (expected 0 or <N>ns|us|ms|s)\n",
+                             argv[i + 1]);
+                return cli_err_code;
+            }
+            otel_opts.min_php_span_ns = ns;
+            has_otel_tuning = true;
+            ++i;
+        } else if (arg == "--otel-max-php-spans") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || is_known_option(argv[i + 1])) {
+                std::fprintf(stderr, "Error: --otel-max-php-spans requires a non-negative integer\n");
+                return cli_err_code;
+            }
+            uint32_t cap = 0;
+            if (!parse_nonneg_u32(argv[i + 1], cap)) {
+                std::fprintf(stderr, "Error: invalid --otel-max-php-spans '%s'\n", argv[i + 1]);
+                return cli_err_code;
+            }
+            otel_opts.max_php_spans = cap;
+            has_otel_tuning = true;
+            ++i;
+        } else if (arg == "--otel-raw-sql") {
+            otel_opts.include_raw_sql = true;
+            has_otel_tuning = true;
         } else if (arg == "--compare") {
             if (compare_path != nullptr) {
                 std::fprintf(stderr, "Error: --compare may only be specified once\n");
@@ -1668,11 +1779,16 @@ int main(int argc, char** argv) {
         return cli_err_code;
     }
 
+    if (has_otel_tuning && otel_out_path == nullptr) {
+        std::fprintf(stderr, "Error: --otel-* options require --otel <out.json|->\n");
+        return cli_err_code;
+    }
+
     if (gate_mode) {
         if (show_summary || show_tree || show_hotspots || sort_mem || sort_alloc || show_queries ||
             show_http ||
             show_errors || show_redis || show_insights || show_events ||
-            chrome_trace_path != nullptr) {
+            chrome_trace_path != nullptr || otel_out_path != nullptr) {
             std::fprintf(stderr,
                          "Error: --assert/--config cannot be combined with display/export flags (only --compare, --warmup, --route, --format, --json, --allow-inconclusive)\n");
             return 3;
@@ -1834,15 +1950,24 @@ int main(int argc, char** argv) {
         }
         if (show_summary || show_tree || show_hotspots || sort_mem || show_queries || show_http ||
             show_errors || show_redis || show_events || chrome_trace_path != nullptr ||
-            compare_path != nullptr) {
+            otel_out_path != nullptr || compare_path != nullptr) {
             std::fprintf(stderr, "Error: --json cannot be combined with other output options\n");
             return 1;
         }
     }
 
+    const bool otel_to_stdout = (otel_out_path != nullptr && std::string_view(otel_out_path) == "-");
+    if (otel_to_stdout &&
+        (show_summary || show_tree || show_hotspots || sort_mem || sort_alloc || show_queries ||
+         show_http || show_errors || show_redis || show_insights || show_events ||
+         chrome_trace_path != nullptr || compare_path != nullptr)) {
+        std::fprintf(stderr, "Error: --otel - (stdout) cannot be combined with other output options\n");
+        return 1;
+    }
+
     if (!show_summary && !show_tree && !show_hotspots && !show_queries && !show_http &&
         !show_errors && !show_redis && !show_insights && !show_events &&
-        chrome_trace_path == nullptr && compare_path == nullptr) {
+        chrome_trace_path == nullptr && otel_out_path == nullptr && compare_path == nullptr) {
         show_summary = true;
     }
 
@@ -1930,6 +2055,33 @@ int main(int argc, char** argv) {
         std::printf("Wrote Chrome Trace JSON to %s (%zu spans)\n",
                     chrome_trace_path,
                     analysis.nodes.size());
+    }
+    if (otel_out_path != nullptr) {
+        inspector::OtelExportStats otel_stats;
+        const std::string otel_json =
+            inspector::export_trace_to_otlp_json(data, analysis, otel_opts, &otel_stats);
+        if (otel_to_stdout) {
+            if (!write_all_stdout(otel_json, true)) {
+                std::fprintf(stderr, "Error: failed to write OTLP JSON to stdout\n");
+                return 1;
+            }
+        } else {
+            if (!write_text_file(otel_out_path, otel_json)) {
+                std::fprintf(stderr, "Failed to write OTLP JSON: %s\n", otel_out_path);
+                return 1;
+            }
+            std::printf("Wrote OTLP JSON to %s (%" PRIu64 " spans: php=%" PRIu64
+                        " sql=%" PRIu64 " http=%" PRIu64 " redis=%" PRIu64 " errors=%" PRIu64
+                        ", pruned=%" PRIu64 ")\n",
+                        otel_out_path,
+                        otel_stats.total_spans,
+                        otel_stats.php_spans,
+                        otel_stats.sql_spans,
+                        otel_stats.http_spans,
+                        otel_stats.redis_spans,
+                        otel_stats.error_events,
+                        otel_stats.php_spans_pruned);
+        }
     }
 
     return 0;

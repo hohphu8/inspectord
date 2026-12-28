@@ -252,6 +252,7 @@
     btnPinTrace: document.getElementById("btn-pin-trace"),
     btnPinBaseline: document.getElementById("btn-pin-baseline"),
     btnPerfetto: document.getElementById("btn-perfetto"),
+    btnOtlp: document.getElementById("btn-otlp"),
     storagePanel: document.getElementById("storage-panel"),
     storageSizeText: document.getElementById("storage-size-text"),
     storageBarTrack: document.getElementById("storage-bar-track"),
@@ -1908,6 +1909,10 @@
     updateInsightsBadge();
     els.btnPerfetto.removeAttribute("href");
     els.btnPerfetto.classList.add("disabled");
+    if (els.btnOtlp) {
+      els.btnOtlp.removeAttribute("href");
+      els.btnOtlp.classList.add("disabled");
+    }
     els.dUri.textContent = `Loading trace #${id}...`;
     els.dMeta.textContent = "Fetching trace detail...";
     if (state.activeTab === "compare") {
@@ -1936,6 +1941,7 @@
       if (state.pendingDetailPin !== null) detail.summary.pinned = state.pendingDetailPin;
       state.detail = detail;
       els.btnPerfetto.classList.remove("disabled");
+      if (els.btnOtlp) els.btnOtlp.classList.remove("disabled");
       precomputeTraceGeometry(detail);
       applyViewModeUI();
       state.zoomStartNs = 0;
@@ -2099,6 +2105,7 @@
     els.dMeta.textContent =
       `#${s.id} · pid=${s.pid} · mode=${s.mode} · events=${s.event_count} (dropped=${s.dropped_events}) · fiber_switches=${a.fiber_switches}${svcSummary}${tidSummary}${trigSummary}`;
     els.btnPerfetto.href = `/api/traces/${s.id}/chrome-trace`;
+    if (els.btnOtlp) els.btnOtlp.href = `/api/traces/${s.id}/otlp`;
 
     const statusBadge = a.incomplete
       ? '<span class="badge badge-warn">incomplete</span>'
@@ -9435,6 +9442,7 @@
           <code class="dist-tp-code">${esc(tpStr)}</code>
         </div>
         <div class="detail-actions">
+          <a class="btn btn-sm" href="/api/distributed/${encodeURIComponent(s.trace_id)}/otlp" download="distributed-${esc(s.trace_id.slice(0, 12))}-otlp.json" title="Export all services in this distributed trace as a single OTLP JSON bundle">Export OTLP JSON</a>
           <button class="btn btn-sm" data-dist-copy="${esc(tpStr)}">Copy traceparent</button>
           <button class="btn btn-sm" data-dist-retry="1">Refresh</button>
         </div>

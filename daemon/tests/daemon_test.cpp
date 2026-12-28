@@ -3478,6 +3478,149 @@ void test_alloc_v9_api_chrome_trace_compare_and_budgets() {
     remove_db_files(db_path);
 }
 
+void test_otel_export_api_ck28_1() {
+    const std::string db_path =
+        "/tmp/inspectord_ck281_otel_" + std::to_string(::getpid()) + ".db";
+    remove_db_files(db_path);
+
+    inspectord::Storage storage;
+    CHECK(storage.open(db_path));
+
+    // Ingest a 2-service W3C distributed trace (gateway -> billing)
+    const uint64_t tid_hi = 0xfeedface01234567ULL;
+    const uint64_t tid_lo = 0x89abcdef00112233ULL;
+    const uint64_t child_span = 0x9988776655443322ULL;
+
+    inspector::SymbolTable gw_syms;
+    CHECK(gw_syms.reserve());
+    const uint32_t gw_s = gw_syms.intern(0x10, "Gateway", "handle", "/app/gw.php", 10, 0);
+    std::vector<inspector::Event> gw_evs = {
+        {0, 0, 0, inspector::EventType::RequestBegin, 0},
+        {1'000'000, gw_s, 0, inspector::EventType::FuncBegin, 0},
+        {29'000'000, gw_s, 0, inspector::EventType::FuncEnd, 0},
+        {30'000'000, 0, 0, inspector::EventType::RequestEnd, 0},
+    };
+    inspector::TraceHeader gw_hdr{};
+    gw_hdr.mode = 0;
+    gw_hdr.pid = 7001;
+    gw_hdr.wall_start_ns = 1700001000000000000ULL;
+    gw_hdr.duration_ns = 30'000'000ULL;
+
+    inspector::TraceContext gw_ctx;
+    gw_ctx.trace_id_hi = tid_hi;
+    gw_ctx.trace_id_lo = tid_lo;
+    gw_ctx.span_id = 0x1000000000000001ULL;
+    gw_ctx.trace_flags = 1;
+    gw_ctx.service_name = "gateway";
+
+    std::vector<inspector::QueryRecord> gw_queries(1);
+    gw_queries[0].start_ns = 2'000'000;
+    gw_queries[0].duration_ns = 1'000'000;
+    gw_queries[0].sql = "SELECT * FROM users WHERE pin = '9999'";
+
+    std::vector<inspector::HttpRecord> gw_http(1);
+    gw_http[0].start_ns = 5'000'000;
+    gw_http[0].duration_ns = 20'000'000;
+    gw_http[0].status_code = 200;
+    gw_http[0].child_span_id = child_span;
+    gw_http[0].method = "POST";
+    gw_http[0].host = "billing.internal:8080";
+    gw_http[0].path = "/pay";
+
+    std::vector<uint8_t> raw_gw;
+    CHECK(inspector::serialize_trace(gw_hdr, "GET", "/checkout?secret=123", gw_syms, gw_evs,
+                                     raw_gw, gw_queries, gw_http, {}, {}, {}, 0, &gw_ctx, {}));
+
+    inspector::SymbolTable bill_syms;
+    CHECK(bill_syms.reserve());
+    std::vector<inspector::Event> bill_evs = {
+        {0, 0, 0, inspector::EventType::RequestBegin, 0},
+        {15'000'000, 0, 0, inspector::EventType::RequestEnd, 0},
+    };
+    inspector::TraceHeader bill_hdr{};
+    bill_hdr.mode = 0;
+    bill_hdr.pid = 7002;
+    bill_hdr.wall_start_ns = gw_hdr.wall_start_ns + 7'000'000ULL;
+    bill_hdr.duration_ns = 15'000'000ULL;
+
+    inspector::TraceContext bill_ctx;
+    bill_ctx.trace_id_hi = tid_hi;
+    bill_ctx.trace_id_lo = tid_lo;
+    bill_ctx.span_id = 0x2000000000000002ULL;
+    bill_ctx.parent_span_id = child_span;
+    bill_ctx.trace_flags = 1;
+    bill_ctx.service_name = "billing";
+
+    std::vector<uint8_t> raw_bill;
+    CHECK(inspector::serialize_trace(bill_hdr, "POST", "/pay", bill_syms, bill_evs, raw_bill, {},
+                                     {}, {}, {}, {}, 0, &bill_ctx, {}));
+
+    inspector::TraceData gw, billing;
+    CHECK(inspector::deserialize_trace(raw_gw, gw));
+    CHECK(inspector::deserialize_trace(raw_bill, billing));
+
+    const int64_t id_gw = storage.insert_trace(gw, inspector::analyze_trace(gw), raw_gw);
+    const int64_t id_bill = storage.insert_trace(billing, inspector::analyze_trace(billing), raw_bill);
+    CHECK(id_gw > 0 && id_bill > 0);
+
+    inspectord::HttpServer http;
+    CHECK(http.start("127.0.0.1", 0, db_path, ""));
+    const uint16_t port = http.bound_port();
+    std::atomic<bool> stop_flag{false};
+    std::thread http_thread([&]() { http.run(stop_flag); });
+
+    // 1. Single trace OTLP export (default: php spans included, SQL fingerprinted)
+    const std::string r1 = http_request_local(
+        port, "GET /api/traces/" + std::to_string(id_gw) + "/otlp HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(r1.find("200 OK") != std::string::npos);
+    CHECK(r1.find("Content-Disposition: attachment; filename=\"trace-" + std::to_string(id_gw) +
+                  "-otlp.json\"") != std::string::npos);
+    CHECK(r1.find("\"resourceSpans\":[") != std::string::npos);
+    CHECK(r1.find("\"Gateway::handle\"") != std::string::npos);
+    CHECK(r1.find("9999") == std::string::npos);
+    CHECK(r1.find("secret=123") == std::string::npos);
+
+    // 2. Single trace OTLP export with query overrides (php_spans=0, raw_sql=1, service=custom)
+    const std::string r2 = http_request_local(
+        port, "GET /api/traces/" + std::to_string(id_gw) +
+                  "/otlp?php_spans=0&raw_sql=1&service=custom-gw HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(r2.find("200 OK") != std::string::npos);
+    CHECK(r2.find("\"Gateway::handle\"") == std::string::npos);
+    CHECK(r2.find("9999") != std::string::npos);
+    CHECK(r2.find("\"service.name\",\"value\":{\"stringValue\":\"custom-gw\"}") != std::string::npos);
+
+    // 3. Invalid query parameter -> 400 Bad Request
+    const std::string r_bad = http_request_local(
+        port, "GET /api/traces/" + std::to_string(id_gw) +
+                  "/otlp?php_spans=maybe HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(r_bad.find("400 Bad Request") != std::string::npos);
+
+    // 4. Distributed multi-service OTLP bundle (/api/distributed/{trace_id}/otlp)
+    const std::string tid_hex = inspector::format_trace_id(tid_hi, tid_lo);
+    const std::string r_dist = http_request_local(
+        port, "GET /api/distributed/" + tid_hex + "/otlp HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(r_dist.find("200 OK") != std::string::npos);
+    CHECK(r_dist.find("distributed-" + tid_hex + "-otlp.json") != std::string::npos);
+    CHECK(r_dist.find("\"service.name\",\"value\":{\"stringValue\":\"gateway\"}") !=
+          std::string::npos);
+    CHECK(r_dist.find("\"service.name\",\"value\":{\"stringValue\":\"billing\"}") !=
+          std::string::npos);
+    CHECK(r_dist.find("\"spanId\":\"2000000000000002\",\"parentSpanId\":\"9988776655443322\"") !=
+          std::string::npos);
+
+    // 5. Unknown subpath / unknown trace_id -> 404
+    const std::string r_404 = http_request_local(
+        port, "GET /api/distributed/" + tid_hex + "/unknown HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(r_404.find("404 Not Found") != std::string::npos);
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    http.wakeup();
+    http_thread.join();
+    http.stop();
+    storage.close();
+    remove_db_files(db_path);
+}
+
 }  // namespace
 
 int main() {
@@ -3503,6 +3646,7 @@ int main() {
     test_distributed_tracing_v10_and_api();
     test_daemon_route_budgets_ck26_3();
     test_alloc_v9_api_chrome_trace_compare_and_budgets();
+    test_otel_export_api_ck28_1();
     std::puts("inspectord_test: all tests passed");
     return 0;
 }

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_set>
 
 #include "inspector/analyzer.hpp"
 #include "inspector/assert_engine.hpp"
@@ -18,6 +19,7 @@
 #include "inspector/diagnosis.hpp"
 #include "inspector/event.hpp"
 #include "inspector/event_buffer.hpp"
+#include "inspector/otel_exporter.hpp"
 #include "inspector/query.hpp"
 #include "inspector/runtime.hpp"
 #include "inspector/symbol_table.hpp"
@@ -6266,6 +6268,282 @@ void test_alloc_v9_codec_analyzer_diagnosis_compare_and_assertions() {
     }
 }
 
+void test_otel_exporter_ck28_1() {
+    using namespace inspector;
+
+    // 1. Build a rich v9 trace with W3C trace context, PHP calls (including tiny + unwound),
+    //    PDO/MySQLi SQL, outbound HTTP with child_span_id & IPv6 host, Redis, Errors, Memory & Alloc.
+    TraceData gw;
+    gw.header.version = kTraceFormatVersion;
+    gw.header.mode = 0;  // always_on
+    gw.header.flags = static_cast<uint8_t>(TraceFlags::HasMemory) |
+                      static_cast<uint8_t>(TraceFlags::HasAlloc);
+    gw.header.pid = 4242;
+    gw.header.wall_start_ns = 1700000000000000000ULL;
+    gw.header.duration_ns = 50'000'000ULL;  // 50 ms
+    gw.header.peak_memory_bytes = 8 * 1024 * 1024;
+    gw.method = "POST";
+    gw.uri = "/api/orders/12345?token=topsecret";
+    gw.trace_context.trace_id_hi = 0x0102030405060708ULL;
+    gw.trace_context.trace_id_lo = 0x090a0b0c0d0e0f10ULL;
+    gw.trace_context.span_id = 0x1111222233334444ULL;
+    gw.trace_context.parent_span_id = 0;
+    gw.trace_context.trace_flags = 1;
+    gw.trace_context.service_name = "gateway";
+
+    gw.symbols = {
+        {1, 10, 0, "OrderController::checkout", "/app/OrderController.php"},
+        {2, 25, 0, "tinyHelper", "/app/OrderController.php"},
+        {3, 40, 0, "riskyStep", "/app/OrderController.php"},
+    };
+    gw.events = {
+        {0, 0, 0, EventType::RequestBegin, 0},
+        {1'000'000, 1, 0, EventType::FuncBegin, 0},
+        {2'000'000, 2, 1, EventType::FuncBegin, 0},
+        {2'020'000, 2, 1, EventType::FuncEnd, 0},  // 20 us (< 100 us default threshold)
+        {3'000'000, 3, 1, EventType::FuncBegin, 0},
+        {3'010'000, 3, 1, EventType::FuncEnd, static_cast<uint8_t>(EventFlags::Unwound)},
+        {48'000'000, 1, 0, EventType::FuncEnd, 0},
+        {50'000'000, 0, 0, EventType::RequestEnd, 0},
+    };
+    gw.memory_samples = {1000, 1000, 1500, 1500, 1500, 2000, 4096, 4096};
+    gw.alloc_samples = {
+        {0, 0},
+        {1024, 2},
+        {2048, 4},
+        {2560, 5},
+        {3072, 6},
+        {4096, 8},
+        {65536, 120},
+        {66000, 125},
+    };
+    gw.header.symbol_count = static_cast<uint32_t>(gw.symbols.size());
+    gw.header.event_count = static_cast<uint32_t>(gw.events.size());
+
+    // SQL query inside OrderController::checkout (contains literal secret value that must be fingerprinted)
+    QueryRecord q1;
+    q1.start_ns = 5'000'000;
+    q1.duration_ns = 3'000'000;
+    q1.op = QueryOp::Query;
+    q1.flags = static_cast<uint8_t>(QueryFlags::DriverMySQLi);
+    q1.sql = "/* comment */ SELECT * FROM orders WHERE email = 'alice@secret.test' AND id = 42";
+    q1.origin_file = "/app/OrderController.php";
+    q1.origin_line = 15;
+    q1.origin_func = "OrderController::checkout";
+    gw.queries.push_back(q1);
+
+    // Outbound HTTP request with W3C child_span_id to billing service
+    const uint64_t billing_parent_span = 0xaaaa1111bbbb2222ULL;
+    HttpRecord h1;
+    h1.start_ns = 10'000'000;
+    h1.duration_ns = 25'000'000;
+    h1.dns_ns = 500'000;
+    h1.ttfb_ns = 20'000'000;
+    h1.status_code = 200;
+    h1.child_span_id = billing_parent_span;
+    h1.method = "POST";
+    h1.host = "[::1]:8081";
+    h1.path = "/charge/999";
+    h1.origin_file = "/app/OrderController.php";
+    h1.origin_line = 20;
+    h1.origin_func = "OrderController::checkout";
+    gw.http_requests.push_back(h1);
+
+    // Redis lookup inside OrderController::checkout
+    RedisRecord r1;
+    r1.start_ns = 36'000'000;
+    r1.duration_ns = 1'000'000;
+    r1.fiber_id = 0;
+    r1.db_index = 2;
+    r1.client = RedisClient::PhpRedis;
+    r1.flags = static_cast<uint8_t>(RedisFlags::Read) | static_cast<uint8_t>(RedisFlags::Hit);
+    r1.command = "GET";
+    r1.key_pattern = "order:<id>";
+    r1.host = "127.0.0.1:6379";
+    r1.origin_file = "/app/OrderController.php";
+    r1.origin_line = 22;
+    r1.origin_func = "OrderController::checkout";
+    gw.redis_commands.push_back(r1);
+
+    // Caught exception inside riskyStep
+    ErrorRecord e1;
+    e1.timestamp_ns = 3'005'000;
+    e1.fiber_id = 0;
+    e1.kind = ErrorKind::Exception;
+    e1.severity = ErrorSeverity::Error;
+    e1.flags = 0;  // caught
+    e1.type_name = "RuntimeException";
+    e1.message = "transient retry";
+    e1.file = "/app/OrderController.php";
+    e1.line = 42;
+    gw.errors.push_back(e1);
+
+    const AnalysisResult gw_an = analyze_trace(gw);
+
+    OtelExportOptions opts;
+    opts.resource_attributes = {{"deployment.environment", "staging"}};
+    OtelExportStats stats;
+    const std::string json = export_trace_to_otlp_json(gw, gw_an, opts, &stats);
+
+    CHECK(stats.trace_count == 1);
+    CHECK(stats.php_spans == 2);         // checkout + unwound riskyStep (tinyHelper pruned)
+    CHECK(stats.php_spans_pruned == 1);  // tinyHelper (< 100 us)
+    CHECK(stats.sql_spans == 1);
+    CHECK(stats.http_spans == 1);
+    CHECK(stats.redis_spans == 1);
+    CHECK(stats.error_events == 1);
+    CHECK(stats.total_spans == 6);       // root + 2 php + 1 sql + 1 http + 1 redis
+
+    // Verify OTLP JSON schema, W3C IDs, semantic conventions, and privacy redaction
+    CHECK(json.find("{\"resourceSpans\":[") == 0);
+    CHECK(json.find("\"key\":\"service.name\",\"value\":{\"stringValue\":\"gateway\"}") !=
+          std::string::npos);
+    CHECK(json.find("\"key\":\"deployment.environment\",\"value\":{\"stringValue\":\"staging\"}") !=
+          std::string::npos);
+    CHECK(json.find("\"traceId\":\"0102030405060708090a0b0c0d0e0f10\"") != std::string::npos);
+    CHECK(json.find("\"spanId\":\"1111222233334444\"") != std::string::npos);
+    CHECK(json.find("\"spanId\":\"aaaa1111bbbb2222\"") != std::string::npos);
+    CHECK(json.find("\"name\":\"POST /api/orders/{id}\"") != std::string::npos);
+    CHECK(json.find("topsecret") == std::string::npos);             // query stripped from url.path
+    CHECK(json.find("alice@secret.test") == std::string::npos);     // SQL fingerprinted by default
+    CHECK(json.find("\"key\":\"db.system\",\"value\":{\"stringValue\":\"mysql\"}") !=
+          std::string::npos);
+    CHECK(json.find("\"key\":\"db.operation.name\",\"value\":{\"stringValue\":\"SELECT\"}") !=
+          std::string::npos);
+    CHECK(json.find("\"key\":\"server.address\",\"value\":{\"stringValue\":\"::1\"}") !=
+          std::string::npos);
+    CHECK(json.find("\"key\":\"server.port\",\"value\":{\"intValue\":\"8081\"}") !=
+          std::string::npos);
+    CHECK(json.find("\"key\":\"db.system\",\"value\":{\"stringValue\":\"redis\"}") !=
+          std::string::npos);
+    CHECK(json.find("\"key\":\"inspector.redis.cache_hit\",\"value\":{\"boolValue\":true}") !=
+          std::string::npos);
+    CHECK(json.find("\"name\":\"exception\"") != std::string::npos);
+    CHECK(json.find("\"key\":\"exception.type\",\"value\":{\"stringValue\":\"RuntimeException\"}") !=
+          std::string::npos);
+    CHECK(json.find("\"key\":\"inspector.alloc_bytes\",\"value\":{\"intValue\":\"66000\"}") !=
+          std::string::npos);
+    CHECK(json.find("tinyHelper") == std::string::npos);
+
+    // 2. Raw SQL + I/O-only mode (no PHP spans)
+    OtelExportOptions io_opts;
+    io_opts.include_php_spans = false;
+    io_opts.include_raw_sql = true;
+    OtelExportStats io_stats;
+    const std::string io_json = export_trace_to_otlp_json(gw, gw_an, io_opts, &io_stats);
+    CHECK(io_stats.php_spans == 0);
+    CHECK(io_stats.php_spans_pruned == 3);
+    CHECK(io_stats.total_spans == 4);  // root + sql + http + redis
+    CHECK(io_stats.error_events == 1);  // error attached to root span
+    CHECK(io_json.find("alice@secret.test") != std::string::npos);
+    CHECK(io_json.find("OrderController::checkout") != std::string::npos);  // still in code.function
+
+    // 3. Distributed multi-service batch export (gateway + billing linked via child_span_id)
+    TraceData billing;
+    billing.header.version = kTraceFormatVersion;
+    billing.header.mode = 0;
+    billing.header.wall_start_ns = gw.header.wall_start_ns + 12'000'000ULL;
+    billing.header.duration_ns = 18'000'000ULL;
+    billing.method = "POST";
+    billing.uri = "/charge/999";
+    billing.trace_context.trace_id_hi = gw.trace_context.trace_id_hi;
+    billing.trace_context.trace_id_lo = gw.trace_context.trace_id_lo;
+    billing.trace_context.span_id = 0x5555666677778888ULL;
+    billing.trace_context.parent_span_id = billing_parent_span;
+    billing.trace_context.trace_flags = 1;
+    billing.trace_context.service_name = "billing";
+    billing.events = {
+        {0, 0, 0, EventType::RequestBegin, 0},
+        {18'000'000, 0, 0, EventType::RequestEnd, 0},
+    };
+    billing.header.event_count = 2;
+    const AnalysisResult billing_an = analyze_trace(billing);
+
+    const OtelTraceInput batch[2] = {{&gw, &gw_an}, {&billing, &billing_an}};
+    OtelExportStats bstats;
+    const std::string bjson = export_traces_to_otlp_json(batch, opts, &bstats);
+    CHECK(bstats.trace_count == 2);
+    CHECK(bstats.total_spans == 7);
+    CHECK(bjson.find("\"service.name\",\"value\":{\"stringValue\":\"gateway\"}") !=
+          std::string::npos);
+    CHECK(bjson.find("\"service.name\",\"value\":{\"stringValue\":\"billing\"}") !=
+          std::string::npos);
+    // Downstream billing root span's parentSpanId matches gateway HTTP CLIENT spanId!
+    CHECK(bjson.find("\"spanId\":\"5555666677778888\",\"parentSpanId\":\"aaaa1111bbbb2222\"") !=
+          std::string::npos);
+
+    // Identical node and client positions in sibling requests must not alias.
+    TraceData peer = gw;
+    peer.trace_context.span_id = 0x1234000012340000ULL;
+    peer.http_requests.front().child_span_id = 0;
+    TraceData other = peer;
+    other.trace_context.span_id++;
+    const OtelTraceInput siblings[] = {{&peer, &gw_an}, {&other, &gw_an}};
+    const auto sibling_json = export_traces_to_otlp_json(siblings, opts);
+    const auto ids_in = [](const std::string& doc) {
+        std::unordered_set<std::string> ids;
+        const std::string key = "\"spanId\":\"";
+        for (size_t pos = 0; (pos = doc.find(key, pos)) != std::string::npos;) {
+            pos += key.size();
+            CHECK(ids.insert(doc.substr(pos, 16)).second);
+        }
+        return ids;
+    };
+    const auto sibling_ids = ids_in(sibling_json);
+    CHECK(sibling_ids.size() == 12);
+    for (const auto& id : ids_in(export_trace_to_otlp_json(other, gw_an, opts))) {
+        CHECK(sibling_ids.contains(id));
+    }
+    CHECK(sibling_json.find("\"flags\":1,") != std::string::npos);
+
+    // A suspended invocation of the same symbol must not own main-fiber I/O.
+    TraceData concurrent;
+    concurrent.header.duration_ns = 10'000'000;
+    concurrent.symbols = gw.symbols;
+    concurrent.events = {
+        {0, 0, 0, EventType::RequestBegin, 0},
+        {1, 1, 0, EventType::FuncBegin, 0},
+        {2, 1, 0, EventType::FiberSwitch, 0},
+        {3, 1, 0, EventType::FuncBegin, 0},
+        {4, 0, 0, EventType::FiberSwitch, 0},
+        {8'100'000, 1, 0, EventType::FiberSwitch, 0},
+        {8'200'000, 1, 0, EventType::FuncEnd, 0},
+        {8'300'000, 0, 0, EventType::FiberSwitch, 0},
+        {9'000'000, 1, 0, EventType::FuncEnd, 0},
+        {10'000'000, 0, 0, EventType::RequestEnd, 0},
+    };
+    concurrent.queries.push_back(q1);
+    const auto fib_json = export_trace_to_otlp_json(concurrent, analyze_trace(concurrent));
+    const std::string marker = "\"spanId\":\"";
+    const auto first_php = fib_json.find(marker, fib_json.find(marker) + marker.size());
+    CHECK(first_php != std::string::npos);
+    const auto main_id = fib_json.substr(first_php + marker.size(), 16);
+    CHECK(fib_json.find("\"parentSpanId\":\"" + main_id + "\",\"name\":\"SQL SELECT\"") !=
+          std::string::npos);
+
+    // 4. Legacy pre-v8 trace without trace_context gets deterministic non-zero IDs
+    TraceData legacy;
+    legacy.header.version = kTraceFormatVersionV4;
+    legacy.header.wall_start_ns = 1700000100000000000ULL;
+    legacy.header.duration_ns = 5'000'000ULL;
+    legacy.method = "GET";
+    legacy.uri = "/legacy";
+    legacy.events = {
+        {0, 0, 0, EventType::RequestBegin, 0},
+        {5'000'000, 0, 0, EventType::RequestEnd, 0},
+    };
+    legacy.header.event_count = 2;
+    const AnalysisResult legacy_an = analyze_trace(legacy);
+    const std::string leg1 = export_trace_to_otlp_json(legacy, legacy_an);
+    const std::string leg2 = export_trace_to_otlp_json(legacy, legacy_an);
+    CHECK(leg1 == leg2);
+    CHECK(leg1.find("\"traceId\":\"00000000000000000000000000000000\"") == std::string::npos);
+    CHECK(leg1.find("\"spanId\":\"0000000000000000\"") == std::string::npos);
+    CHECK(leg1.find("\"parentSpanId\"") == std::string::npos);
+    CHECK(leg1.find("\"service.name\",\"value\":{\"stringValue\":\"php-app\"}") !=
+          std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -6299,6 +6577,7 @@ int main() {
     test_ck26_2_batch_and_budgets();
     test_alloc_tracking_side_buffer_and_runtime();
     test_alloc_v9_codec_analyzer_diagnosis_compare_and_assertions();
+    test_otel_exporter_ck28_1();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }

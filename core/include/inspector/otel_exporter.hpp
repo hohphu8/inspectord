@@ -66,6 +66,13 @@ class OtelJsonBatch {
     OtelExportStats stats_{};
 };
 
+// Export a single analyzed trace into a single OTLP ResourceSpans JSON object
+// (without the outer {"resourceSpans":[...]} wrapper), suitable for incremental batching.
+[[nodiscard]] std::string export_resource_span_json(const TraceData& trace,
+                                                    const AnalysisResult& analysis,
+                                                    const OtelExportOptions& options = {},
+                                                    OtelExportStats* stats = nullptr);
+
 // Export a single analyzed trace into an OpenTelemetry OTLP/HTTP JSON
 // ExportTraceServiceRequest payload: {"resourceSpans":[...]}.
 [[nodiscard]] std::string export_trace_to_otlp_json(const TraceData& trace,

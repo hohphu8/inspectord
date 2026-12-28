@@ -24,6 +24,7 @@
 #include "inspector/trace_format.hpp"
 #include "inspector/trigger.hpp"
 #include "inspectord/http_server.hpp"
+#include "inspectord/otlp_bridge.hpp"
 #include "inspectord/server.hpp"
 #include "inspectord/storage.hpp"
 
@@ -3621,6 +3622,391 @@ void test_otel_export_api_ck28_1() {
     remove_db_files(db_path);
 }
 
+struct MockOtlpCollector {
+    int listen_fd = -1;
+    uint16_t port = 0;
+    std::atomic<bool> stop{false};
+    std::mutex mu;
+    std::vector<int> status_plan;
+    size_t status_cursor = 0;
+    std::string reply_body = "{}";
+    std::vector<std::string> raw_requests;
+    std::vector<std::string> bodies;
+    std::thread th;
+
+    bool start(std::vector<int> plan) {
+        status_plan = std::move(plan);
+        listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (listen_fd < 0) return false;
+        int one = 1;
+        ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        struct sockaddr_in addr {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (::bind(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            ::listen(listen_fd, 16) != 0) {
+            ::close(listen_fd);
+            listen_fd = -1;
+            return false;
+        }
+        socklen_t len = sizeof(addr);
+        if (::getsockname(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), &len) != 0) {
+            ::close(listen_fd);
+            listen_fd = -1;
+            return false;
+        }
+        port = ::ntohs(addr.sin_port);
+        th = std::thread([this]() { run(); });
+        return true;
+    }
+
+    void run() {
+        while (!stop.load(std::memory_order_acquire)) {
+            struct timeval tv {};
+            tv.tv_sec = 0;
+            tv.tv_usec = 50'000;
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(listen_fd, &rfds);
+            const int rc = ::select(listen_fd + 1, &rfds, nullptr, nullptr, &tv);
+            if (rc <= 0) continue;
+            const int cfd = ::accept(listen_fd, nullptr, nullptr);
+            if (cfd < 0) continue;
+
+            std::string req;
+            char buf[2048];
+            size_t header_end = std::string::npos;
+            size_t content_len = 0;
+            for (;;) {
+                const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+                if (header_end == std::string::npos) {
+                    const size_t pos = req.find("\r\n\r\n");
+                    if (pos != std::string::npos) {
+                        header_end = pos + 4;
+                        const size_t cl = req.find("Content-Length:");
+                        if (cl != std::string::npos && cl < pos) {
+                            content_len = static_cast<size_t>(std::strtoull(
+                                req.c_str() + cl + 15, nullptr, 10));
+                        }
+                    }
+                }
+                if (header_end != std::string::npos && req.size() >= header_end + content_len) {
+                    break;
+                }
+            }
+
+            int code = 200;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                raw_requests.push_back(req);
+                bodies.push_back(header_end != std::string::npos ? req.substr(header_end) : "");
+                if (status_cursor < status_plan.size()) {
+                    code = status_plan[status_cursor++];
+                }
+            }
+            const std::string resp =
+                "HTTP/1.1 " + std::to_string(code) +
+                " Mock\r\nContent-Type: application/json\r\nContent-Length: " +
+                std::to_string(reply_body.size()) + "\r\nConnection: close\r\n\r\n" + reply_body;
+            (void)::send(cfd, resp.data(), resp.size(), MSG_NOSIGNAL);
+            ::close(cfd);
+        }
+    }
+
+    void shutdown() {
+        stop.store(true, std::memory_order_release);
+        if (th.joinable()) th.join();
+        if (listen_fd >= 0) {
+            ::close(listen_fd);
+            listen_fd = -1;
+        }
+    }
+
+    ~MockOtlpCollector() { shutdown(); }
+};
+
+void test_otlp_bridge_async_batch_retry_and_fail_open_ck28_2() {
+    // 1. Endpoint and header parser validation
+    {
+        inspectord::ParsedOtlpEndpoint ep;
+        std::string err;
+        CHECK(inspectord::parse_otlp_endpoint("http://127.0.0.1:4318", false, ep, err));
+        CHECK(ep.host == "127.0.0.1" && ep.port == 4318 && ep.path == "/v1/traces");
+        CHECK(ep.normalized_url == "http://127.0.0.1:4318/v1/traces");
+
+        CHECK(inspectord::parse_otlp_endpoint("http://[::1]:4318/otlp", true, ep, err));
+        CHECK(ep.host == "::1" && ep.port == 4318 && ep.path == "/otlp/v1/traces");
+        CHECK(ep.host_header == "[::1]:4318");
+
+        CHECK(inspectord::parse_otlp_endpoint("http://collector:4318", false, ep, err, true));
+        CHECK(ep.path == "/");
+        CHECK(inspectord::parse_otlp_endpoint("http://collector:4318/v1/traces", true, ep, err));
+        CHECK(ep.path == "/v1/traces/v1/traces");
+        CHECK(!inspectord::parse_otlp_endpoint("https://otel.example.com/v1/traces", false, ep, err));
+        CHECK(err.find("sidecar") != std::string::npos);
+        CHECK(!inspectord::parse_otlp_endpoint("http://user:pass@127.0.0.1:4318/v1/traces", false,
+                                               ep, err));
+        CHECK(!inspectord::parse_otlp_endpoint("http://127.0.0.1:4318/v1/traces\r\nX: y", false,
+                                               ep, err));
+
+        std::pair<std::string, std::string> kv;
+        CHECK(inspectord::parse_otlp_header_pair("X-Api-Key=abc123", true, kv, err));
+        CHECK(kv.first == "X-Api-Key" && kv.second == "abc123");
+        CHECK(!inspectord::parse_otlp_header_pair("Host=evil.com", true, kv, err));
+        CHECK(!inspectord::parse_otlp_header_pair("Content-Length=99", true, kv, err));
+        CHECK(!inspectord::parse_otlp_header_pair("X-Bad=a\r\nb", true, kv, err));
+
+        std::vector<std::pair<std::string, std::string>> hdrs;
+        CHECK(inspectord::parse_otlp_headers_env("Authorization=Bearer%20tok, X-Env=dev", hdrs, err));
+        CHECK(hdrs.size() == 2 && hdrs[0].first == "Authorization" &&
+              hdrs[0].second == "Bearer tok" && hdrs[1].first == "X-Env" && hdrs[1].second == "dev");
+    }
+
+    auto make_trace = [](const std::string& svc, uint64_t sid, uint64_t psid, uint64_t child_sid) {
+        inspector::TraceData tr;
+        tr.header.version = inspector::kTraceFormatVersion;
+        tr.header.mode = 0;
+        tr.header.wall_start_ns = 1700002000000000000ULL;
+        tr.header.duration_ns = 5'000'000ULL;
+        tr.header.pid = 8001;
+        tr.method = "GET";
+        tr.uri = "/" + svc;
+        tr.trace_context.trace_id_hi = 0x1122334455667788ULL;
+        tr.trace_context.trace_id_lo = 0x99aabbccddeeff00ULL;
+        tr.trace_context.span_id = sid;
+        tr.trace_context.parent_span_id = psid;
+        tr.trace_context.trace_flags = 1;
+        tr.trace_context.service_name = svc;
+        tr.events = {
+            {0, 0, 0, inspector::EventType::RequestBegin, 0},
+            {5'000'000, 0, 0, inspector::EventType::RequestEnd, 0},
+        };
+        tr.header.event_count = 2;
+        if (child_sid != 0) {
+            inspector::HttpRecord h;
+            h.start_ns = 1'000'000;
+            h.duration_ns = 3'000'000;
+            h.status_code = 200;
+            h.child_span_id = child_sid;
+            h.method = "POST";
+            h.host = "billing:8081";
+            h.path = "/pay";
+            tr.http_requests.push_back(h);
+        }
+        return tr;
+    };
+
+    const uint64_t link_sid = 0xabcd000011112222ULL;
+    const auto tr_gw = make_trace("gateway", 0x1001, 0, link_sid);
+    const auto tr_bill = make_trace("billing", 0x2002, link_sid, 0);
+    const auto an_gw = inspector::analyze_trace(tr_gw);
+    const auto an_bill = inspector::analyze_trace(tr_bill);
+
+    // 2. Live batch push + custom header + /api/health privacy check
+    {
+        MockOtlpCollector mock;
+        CHECK(mock.start({200}));
+
+        inspectord::OtlpBridge bridge;
+        inspectord::OtlpBridgeConfig cfg;
+        cfg.endpoint_url = "http://127.0.0.1:" + std::to_string(mock.port) + "/v1/traces";
+        cfg.headers = {{"X-Api-Key", "super-secret-header"}};
+        cfg.batch_size = 2;
+        cfg.flush_interval_ms = 500;
+        cfg.timeout_ms = 2000;
+        std::string err;
+        CHECK(bridge.start(cfg, err));
+
+        // Wire into HttpServer to verify /api/health telemetry & secret redaction
+        const std::string db_path =
+            "/tmp/inspectord_ck282_health_" + std::to_string(::getpid()) + ".db";
+        remove_db_files(db_path);
+        inspectord::Storage st;
+        CHECK(st.open(db_path));
+        inspectord::HttpServer http;
+        http.set_otlp_stats_provider([&]() { return bridge.stats(); });
+        CHECK(http.start("127.0.0.1", 0, db_path, ""));
+        const uint16_t hport = http.bound_port();
+        std::atomic<bool> hstop{false};
+        std::thread hth([&]() { http.run(hstop); });
+
+        CHECK(bridge.enqueue(tr_gw, an_gw));
+        CHECK(bridge.enqueue(tr_bill, an_bill));
+
+        for (int i = 0; i < 60; ++i) {
+            if (bridge.stats().exported_traces >= 2) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+
+        const auto bstats = bridge.stats();
+        CHECK(bstats.enabled);
+        CHECK(bstats.exported_traces == 2);
+        CHECK(bstats.exported_batches == 1);
+        CHECK(bstats.failed_batches == 0);
+        CHECK(bstats.dropped_traces == 0);
+        CHECK(bstats.last_http_status == 200);
+
+        {
+            std::lock_guard<std::mutex> lk(mock.mu);
+            CHECK(mock.raw_requests.size() == 1);
+            CHECK(mock.raw_requests[0].find("POST /v1/traces HTTP/1.1\r\n") == 0);
+            CHECK(mock.raw_requests[0].find("Content-Type: application/json\r\n") !=
+                  std::string::npos);
+            CHECK(mock.raw_requests[0].find("X-Api-Key: super-secret-header\r\n") !=
+                  std::string::npos);
+            CHECK(mock.bodies[0].find("\"gateway\"") != std::string::npos);
+            CHECK(mock.bodies[0].find("\"billing\"") != std::string::npos);
+            CHECK(mock.bodies[0].find("\"parentSpanId\":\"abcd000011112222\"") !=
+                  std::string::npos);
+        }
+
+        const std::string health =
+            http_request_local(hport, "GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(health.find("\"otlp\":{\"enabled\":true") != std::string::npos);
+        CHECK(health.find("\"exported_traces\":2") != std::string::npos);
+        CHECK(health.find("super-secret-header") == std::string::npos);  // never leak header value!
+
+        hstop.store(true, std::memory_order_relaxed);
+        http.wakeup();
+        hth.join();
+        http.stop();
+        st.close();
+        remove_db_files(db_path);
+        bridge.stop();
+        mock.shutdown();
+    }
+
+    // A partial receipt is final. There is no per-trace attribution.
+    {
+        MockOtlpCollector mock;
+        mock.reply_body = R"({"partialSuccess":{"rejectedSpans":"1"}})";
+        CHECK(mock.start({200}));
+        inspectord::OtlpBridge bridge;
+        inspectord::OtlpBridgeConfig cfg;
+        cfg.endpoint_url = "http://127.0.0.1:" + std::to_string(mock.port);
+        cfg.batch_size = 1;
+        std::string err;
+        CHECK(bridge.start(cfg, err));
+        CHECK(bridge.enqueue(tr_gw, an_gw));
+        for (int i = 0; i < 80 && !bridge.stats().partial_batches; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        bridge.stop();
+        mock.shutdown();
+        const auto stats = bridge.stats();
+        CHECK(stats.partial_batches == 1 && stats.partial_traces == 1);
+        CHECK(stats.rejected_spans == 1 && stats.exported_traces == 0);
+        CHECK(mock.raw_requests.size() == 1);
+    }
+
+    // 3. Transient HTTP 503 retries and succeeds on 2nd attempt
+    {
+        MockOtlpCollector mock;
+        CHECK(mock.start({503, 200}));
+
+        inspectord::OtlpBridge bridge;
+        inspectord::OtlpBridgeConfig cfg;
+        cfg.endpoint_url = "http://127.0.0.1:" + std::to_string(mock.port) + "/v1/traces";
+        cfg.batch_size = 1;
+        cfg.flush_interval_ms = 100;
+        cfg.max_retries = 2;
+        std::string err;
+        CHECK(bridge.start(cfg, err));
+        CHECK(bridge.enqueue(tr_gw, an_gw));
+
+        for (int i = 0; i < 80; ++i) {
+            if (bridge.stats().exported_traces >= 1) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        const auto s = bridge.stats();
+        CHECK(s.exported_traces == 1 && s.failed_batches == 0 && s.last_http_status == 200);
+        {
+            std::lock_guard<std::mutex> lk(mock.mu);
+            CHECK(mock.raw_requests.size() == 2);
+        }
+        bridge.stop();
+        mock.shutdown();
+    }
+
+    // 4. Non-retryable HTTP 400 fails immediately without retrying
+    {
+        MockOtlpCollector mock;
+        CHECK(mock.start({400, 200}));
+
+        inspectord::OtlpBridge bridge;
+        inspectord::OtlpBridgeConfig cfg;
+        cfg.endpoint_url = "http://127.0.0.1:" + std::to_string(mock.port) + "/v1/traces";
+        cfg.batch_size = 1;
+        cfg.flush_interval_ms = 100;
+        cfg.max_retries = 2;
+        std::string err;
+        CHECK(bridge.start(cfg, err));
+        CHECK(bridge.enqueue(tr_gw, an_gw));
+
+        for (int i = 0; i < 60; ++i) {
+            if (bridge.stats().failed_batches >= 1) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        const auto s = bridge.stats();
+        CHECK(s.failed_batches == 1 && s.failed_traces == 1 && s.exported_traces == 0 &&
+              s.last_http_status == 400);
+        {
+            std::lock_guard<std::mutex> lk(mock.mu);
+            CHECK(mock.raw_requests.size() == 1);
+        }
+        bridge.stop();
+        mock.shutdown();
+    }
+
+    // 5. Fail-open bounded queue + fast shutdown when collector port is refused
+    {
+        // Reserve an unused loopback port and close it immediately -> ECONNREFUSED.
+        int tmp_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(tmp_fd >= 0);
+        struct sockaddr_in addr {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        CHECK(::bind(tmp_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
+        socklen_t len = sizeof(addr);
+        CHECK(::getsockname(tmp_fd, reinterpret_cast<struct sockaddr*>(&addr), &len) == 0);
+        const uint16_t dead_port = ::ntohs(addr.sin_port);
+        ::close(tmp_fd);
+
+        inspectord::OtlpBridge bridge;
+        inspectord::OtlpBridgeConfig cfg;
+        cfg.endpoint_url = "http://127.0.0.1:" + std::to_string(dead_port) + "/v1/traces";
+        cfg.batch_size = 2;
+        cfg.flush_interval_ms = 2000;
+        cfg.max_queue_size = 2;
+        cfg.timeout_ms = 300;
+        cfg.max_retries = 1;
+        std::string err;
+        CHECK(bridge.start(cfg, err));
+
+        size_t dropped = 0;
+        for (int i = 0; i < 12; ++i) {
+            if (!bridge.enqueue(tr_gw, an_gw)) {
+                ++dropped;
+            }
+        }
+        CHECK(dropped > 0);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        bridge.stop();
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count();
+        CHECK(elapsed_ms < 2000);
+        const auto s = bridge.stats();
+        CHECK(s.dropped_traces >= dropped);
+        CHECK(s.exported_traces == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3647,6 +4033,7 @@ int main() {
     test_daemon_route_budgets_ck26_3();
     test_alloc_v9_api_chrome_trace_compare_and_budgets();
     test_otel_export_api_ck28_1();
+    test_otlp_bridge_async_batch_retry_and_fail_open_ck28_2();
     std::puts("inspectord_test: all tests passed");
     return 0;
 }

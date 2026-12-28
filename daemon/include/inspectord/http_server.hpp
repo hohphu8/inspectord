@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "inspector/budget_config.hpp"
+#include "inspectord/otlp_bridge.hpp"
 #include "inspectord/storage.hpp"
 
 namespace inspectord {
@@ -53,6 +54,9 @@ public:
     void set_cleanup_stats_provider(std::function<CleanupStats()> provider) {
         cleanup_stats_provider_ = std::move(provider);
     }
+    void set_otlp_stats_provider(std::function<OtlpBridgeStats()> provider) {
+        otlp_stats_provider_ = std::move(provider);
+    }
     void wakeup() noexcept;
 
     [[nodiscard]] uint16_t bound_port() const noexcept { return bound_port_; }
@@ -81,6 +85,7 @@ private:
     std::function<bool(bool)> clear_handler_;
     std::function<bool(CleanupStats*)> cleanup_handler_;
     std::function<CleanupStats()> cleanup_stats_provider_;
+    std::function<OtlpBridgeStats()> otlp_stats_provider_;
 };
 
 }  // namespace inspectord

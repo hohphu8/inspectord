@@ -200,6 +200,7 @@
     sidebarResizer: document.getElementById("sidebar-resizer"),
     btnToggleSidebar: document.getElementById("btn-toggle-sidebar"),
     sseBadge: document.getElementById("sse-badge"),
+    otlpBadge: document.getElementById("otlp-badge"),
     btnPauseLive: document.getElementById("btn-pause-live"),
     baselinePill: document.getElementById("baseline-pill"),
     baselinePillText: document.getElementById("baseline-pill-text"),
@@ -1093,6 +1094,60 @@
       limits.length > 0 ? `Retention: ${limits.join(" · ")}` : "Retention: unlimited";
   }
 
+  function renderOtlpBadge(otlp) {
+    if (!els.otlpBadge) return;
+    if (!otlp || !otlp.enabled) {
+      els.otlpBadge.classList.add("hidden");
+      return;
+    }
+    const exp = otlp.exported_traces || 0;
+    const fail = otlp.failed_batches || 0;
+    const drop = otlp.dropped_traces || 0;
+    const q = otlp.queued || 0;
+    els.otlpBadge.classList.remove("hidden");
+    const partial = otlp.partial_traces || 0;
+    const affected = (otlp.failed_traces || 0) + drop + partial;
+    if (affected > 0) {
+      els.otlpBadge.className = "badge badge-warn";
+      els.otlpBadge.textContent = `OTLP ${exp} (!${affected})`;
+    } else {
+      els.otlpBadge.className = "badge badge-ok";
+      els.otlpBadge.textContent = exp > 0 ? `OTLP ${exp}` : "OTLP on";
+    }
+    const parts = [
+      `OTLP Bridge -> ${otlp.endpoint || ""}`,
+      `exported: ${exp} traces (${otlp.exported_batches || 0} batches)`,
+      `queued: ${q}`,
+      `failed: ${fail} batches (${otlp.failed_traces || 0} traces)`,
+      `partial: ${partial} traces in ${otlp.partial_batches || 0} batches, ${otlp.rejected_spans || 0} spans rejected`,
+      `dropped: ${drop}`,
+    ];
+    if (otlp.last_error) parts.push(`last error: ${otlp.last_error}`);
+    els.otlpBadge.title = parts.join("\n");
+  }
+
+  // The bridge can finish a timer flush or a retry without another storage event.
+  let otlpTimer = null;
+  let healthPending = false;
+  async function fetchHealthOtlp() {
+    if (healthPending) return;
+    clearTimeout(otlpTimer);
+    healthPending = true;
+    let refresh = true;
+    try {
+      const resp = await fetch("/api/health");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      renderOtlpBadge(data.otlp);
+      refresh = Boolean(data.otlp && data.otlp.enabled);
+    } catch (_) {
+      // Retry after transient network errors.
+    } finally {
+      healthPending = false;
+      if (refresh) otlpTimer = setTimeout(fetchHealthOtlp, 2000);
+    }
+  }
+
   async function fetchStorage() {
     const seq = ++state.storageSeq;
     try {
@@ -1102,6 +1157,7 @@
       if (seq !== state.storageSeq) return;
       state.storage = data;
       renderStoragePanel();
+      fetchHealthOtlp();
     } catch (_) {
       // Ignore transient network errors.
     }

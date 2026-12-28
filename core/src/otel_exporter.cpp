@@ -1079,6 +1079,20 @@ void append_resource_span(std::string& out,
 
 }  // namespace
 
+std::string export_resource_span_json(const TraceData& trace,
+                                      const AnalysisResult& analysis,
+                                      const OtelExportOptions& options,
+                                      OtelExportStats* stats) {
+    OtelExportStats local_stats;
+    std::string out;
+    out.reserve(4096);
+    append_resource_span(out, trace, analysis, options, local_stats);
+    if (stats != nullptr) {
+        *stats = local_stats;
+    }
+    return out;
+}
+
 std::string export_trace_to_otlp_json(const TraceData& trace,
                                       const AnalysisResult& analysis,
                                       const OtelExportOptions& options,

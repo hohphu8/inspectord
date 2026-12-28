@@ -2788,12 +2788,45 @@ void HttpServer::handle_http_client(int fd) {
             std::lock_guard<std::mutex> lock(policy_mu_);
             has_budgets = has_budget_config_;
         }
-        char body[160];
-        std::snprintf(body,
-                      sizeof(body),
-                      "{\"status\":\"ok\",\"traces\":%" PRId64 ",\"budgets_configured\":%s}",
-                      count,
-                      has_budgets ? "true" : "false");
+        OtlpBridgeStats otlp;
+        if (otlp_stats_provider_) {
+            otlp = otlp_stats_provider_();
+        }
+        std::string body;
+        body.reserve(256 + otlp.endpoint.size() + otlp.last_error.size());
+        body.append("{\"status\":\"ok\",\"traces\":");
+        body.append(std::to_string(count));
+        body.append(",\"budgets_configured\":");
+        body.append(has_budgets ? "true" : "false");
+        body.append(",\"otlp\":{\"enabled\":");
+        body.append(otlp.enabled ? "true" : "false");
+        if (otlp.enabled) {
+            body.append(",\"endpoint\":");
+            inspector::append_json_string(body, otlp.endpoint);
+            body.append(",\"queued\":");
+            body.append(std::to_string(otlp.queued));
+            body.append(",\"exported_traces\":");
+            body.append(std::to_string(otlp.exported_traces));
+            body.append(",\"exported_batches\":");
+            body.append(std::to_string(otlp.exported_batches));
+            body.append(",\"partial_batches\":");
+            body.append(std::to_string(otlp.partial_batches));
+            body.append(",\"partial_traces\":");
+            body.append(std::to_string(otlp.partial_traces));
+            body.append(",\"rejected_spans\":");
+            body.append(std::to_string(otlp.rejected_spans));
+            body.append(",\"failed_batches\":");
+            body.append(std::to_string(otlp.failed_batches));
+            body.append(",\"failed_traces\":");
+            body.append(std::to_string(otlp.failed_traces));
+            body.append(",\"dropped_traces\":");
+            body.append(std::to_string(otlp.dropped_traces));
+            body.append(",\"last_http_status\":");
+            body.append(std::to_string(otlp.last_http_status));
+            body.append(",\"last_error\":");
+            inspector::append_json_string(body, otlp.last_error);
+        }
+        body.append("}}");
         send_http_response(fd, 200, "OK", "application/json", body);
         ::close(fd);
         return;

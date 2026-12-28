@@ -3,6 +3,7 @@ find_package(Threads REQUIRED)
 
 add_library(inspectord_lib STATIC
     src/http_server.cpp
+    src/otlp_bridge.cpp
     src/server.cpp
     src/storage.cpp
 )
@@ -17,6 +18,11 @@ target_link_libraries(inspectord_lib
         inspector_core
         SQLite::SQLite3
         Threads::Threads
+)
+
+target_compile_definitions(inspectord_lib
+    PRIVATE
+        INSPECTOR_VERSION_STR="${PROJECT_VERSION}"
 )
 
 target_compile_options(inspectord_lib PRIVATE

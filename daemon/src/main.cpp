@@ -16,6 +16,7 @@
 
 #include "inspector/budget_config.hpp"
 #include "inspectord/http_server.hpp"
+#include "inspectord/otlp_bridge.hpp"
 #include "inspectord/server.hpp"
 #include "inspectord/storage.hpp"
 
@@ -33,6 +34,10 @@ void print_usage(const char* prog) {
         "Usage: %s [--socket <path>] [--db <path>] [--http <host:port>] [--no-http]\n"
         "          [--ui-dir <dir>] [--budgets <file.yml>] [--max-traces <N>]\n"
         "          [--max-db-size <size>] [--retention <duration>] [--cleanup-interval <duration>]\n"
+        "          [--otlp-endpoint <http://host:port/v1/traces>] [--otlp-header <Key=Value>]...\n"
+        "          [--otlp-service <name>] [--otlp-timeout <dur>] [--otlp-batch-size <N>]\n"
+        "          [--otlp-flush-interval <dur>] [--otlp-queue-size <N>] [--otlp-no-php-spans]\n"
+        "          [--otlp-min-span <dur>] [--otlp-max-php-spans <N>] [--otlp-raw-sql]\n"
         "          [--quiet] [--list [limit]]\n"
         "\n"
         "Budget & retention options (0 = unlimited):\n"
@@ -40,8 +45,105 @@ void print_usage(const char* prog) {
         "  --max-traces <N>             Max stored traces (default: 10000)\n"
         "  --max-db-size <size>         Max SQLite DB size, e.g. 512M, 1G (default: 1G)\n"
         "  --retention <duration>       Max trace age, e.g. 30m, 24h, 7d (default: 24h)\n"
-        "  --cleanup-interval <dur>     Background cleanup interval (default: 30s)\n",
+        "  --cleanup-interval <dur>     Background cleanup interval (default: 30s)\n"
+        "\n"
+        "OpenTelemetry OTLP/HTTP bridge options (or OTEL_EXPORTER_OTLP_* env vars):\n"
+        "  --otlp-endpoint <url>        Forward ingested traces to an OTLP/HTTP JSON endpoint\n"
+        "  --otlp-header <Key=Value>    Extra HTTP header (repeatable; e.g. Authorization=...)\n"
+        "  --otlp-service <name>        Fallback service.name when trace has none (default: php-app)\n"
+        "  --otlp-timeout <dur>         HTTP POST timeout (default: 5s)\n"
+        "  --otlp-batch-size <N>        Traces per OTLP batch (default: 32, max: 512)\n"
+        "  --otlp-flush-interval <dur>  Max batch wait before flush (default: 2s)\n"
+        "  --otlp-queue-size <N>        Max fail-open queued traces (default: 1024)\n"
+        "  --otlp-no-php-spans          Export only root request + SQL/HTTP/Redis + error events\n"
+        "  --otlp-min-span <dur>        Minimum PHP span duration to export (default: 100us)\n"
+        "  --otlp-max-php-spans <N>     Max PHP spans per trace (default: 500, 0 = unlimited)\n"
+        "  --otlp-raw-sql               Emit raw SQL in db.query.text instead of privacy redaction\n",
         prog);
+}
+
+bool parse_duration_ms(std::string_view spec, uint32_t& out) {
+    if (spec.empty()) {
+        return false;
+    }
+    size_t num_end = 0;
+    while (num_end < spec.size() &&
+           std::isdigit(static_cast<unsigned char>(spec[num_end])) != 0) {
+        ++num_end;
+    }
+    if (num_end == 0) {
+        return false;
+    }
+    uint64_t val = 0;
+    const auto [ptr, ec] = std::from_chars(spec.data(), spec.data() + num_end, val);
+    if (ec != std::errc{} || ptr != spec.data() + num_end) {
+        return false;
+    }
+    std::string suffix;
+    for (size_t i = num_end; i < spec.size(); ++i) {
+        suffix.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(spec[i]))));
+    }
+    uint64_t mult = 1;
+    if (suffix == "ms") {
+        mult = 1;
+    } else if (suffix.empty() || suffix == "s") {
+        mult = 1000;
+    } else if (suffix == "m") {
+        mult = 60'000;
+    } else {
+        return false;
+    }
+    if (val == 0 || val > std::numeric_limits<uint32_t>::max() / mult) {
+        return false;
+    }
+    out = static_cast<uint32_t>(val * mult);
+    return true;
+}
+
+bool parse_duration_ns(std::string_view spec, uint64_t& out) {
+    if (spec.empty()) {
+        return false;
+    }
+    size_t num_end = 0;
+    while (num_end < spec.size() &&
+           std::isdigit(static_cast<unsigned char>(spec[num_end])) != 0) {
+        ++num_end;
+    }
+    if (num_end == 0) {
+        return false;
+    }
+    uint64_t val = 0;
+    const auto [ptr, ec] = std::from_chars(spec.data(), spec.data() + num_end, val);
+    if (ec != std::errc{} || ptr != spec.data() + num_end) {
+        return false;
+    }
+    std::string suffix;
+    for (size_t i = num_end; i < spec.size(); ++i) {
+        suffix.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(spec[i]))));
+    }
+    uint64_t mult = 1;
+    if (suffix.empty()) {
+        if (val != 0) {
+            return false;
+        }
+        out = 0;
+        return true;
+    } else if (suffix == "ns") {
+        mult = 1;
+    } else if (suffix == "us") {
+        mult = 1'000ULL;
+    } else if (suffix == "ms") {
+        mult = 1'000'000ULL;
+    } else if (suffix == "s") {
+        mult = 1'000'000'000ULL;
+    } else {
+        return false;
+    }
+    if (val > std::numeric_limits<uint64_t>::max() / mult) {
+        return false;
+    }
+    out = val * mult;
+    return true;
 }
 
 bool parse_u64_strict(std::string_view s, uint64_t& out) {
@@ -278,6 +380,10 @@ int main(int argc, char** argv) {
     bool has_budgets = false;
     inspector::BudgetConfig budget_config{};
     inspectord::RetentionPolicy retention_policy{};
+    inspectord::OtlpBridgeConfig otlp_config{};
+    bool otlp_endpoint_from_cli = false;
+    bool otlp_service_from_cli = false;
+    bool otlp_headers_from_cli = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -351,6 +457,71 @@ int main(int argc, char** argv) {
                 return 1;
             }
             retention_policy.cleanup_interval_seconds = static_cast<uint32_t>(sec);
+        } else if (arg == "--otlp-endpoint" && i + 1 < argc) {
+            otlp_config.endpoint_url = argv[++i];
+            otlp_config.endpoint_is_base = false;
+            otlp_endpoint_from_cli = true;
+        } else if (arg == "--otlp-header" && i + 1 < argc) {
+            std::pair<std::string, std::string> kv;
+            std::string herr;
+            if (!inspectord::parse_otlp_header_pair(argv[++i], true, kv, herr)) {
+                std::fprintf(stderr, "Invalid --otlp-header: %s\n", herr.c_str());
+                return 1;
+            }
+            otlp_config.headers.push_back(std::move(kv));
+            otlp_headers_from_cli = true;
+        } else if (arg == "--otlp-service" && i + 1 < argc) {
+            otlp_config.export_options.service_name = argv[++i];
+            otlp_config.export_options.override_service_name = false;
+            otlp_service_from_cli = true;
+        } else if (arg == "--otlp-timeout" && i + 1 < argc) {
+            uint32_t ms = 0;
+            if (!parse_duration_ms(argv[++i], ms) || ms < 100 || ms > 60'000) {
+                std::fprintf(stderr, "Invalid --otlp-timeout value (100ms..60s): %s\n", argv[i]);
+                return 1;
+            }
+            otlp_config.timeout_ms = ms;
+        } else if (arg == "--otlp-batch-size" && i + 1 < argc) {
+            uint64_t n = 0;
+            if (!parse_u64_strict(argv[++i], n) || n == 0 || n > 512) {
+                std::fprintf(stderr, "Invalid --otlp-batch-size value (1..512): %s\n", argv[i]);
+                return 1;
+            }
+            otlp_config.batch_size = static_cast<uint32_t>(n);
+        } else if (arg == "--otlp-flush-interval" && i + 1 < argc) {
+            uint32_t ms = 0;
+            if (!parse_duration_ms(argv[++i], ms) || ms < 50 || ms > 60'000) {
+                std::fprintf(stderr, "Invalid --otlp-flush-interval value (50ms..60s): %s\n",
+                             argv[i]);
+                return 1;
+            }
+            otlp_config.flush_interval_ms = ms;
+        } else if (arg == "--otlp-queue-size" && i + 1 < argc) {
+            uint64_t n = 0;
+            if (!parse_u64_strict(argv[++i], n) || n == 0 || n > 100'000) {
+                std::fprintf(stderr, "Invalid --otlp-queue-size value (1..100000): %s\n", argv[i]);
+                return 1;
+            }
+            otlp_config.max_queue_size = static_cast<uint32_t>(n);
+        } else if (arg == "--otlp-no-php-spans") {
+            otlp_config.export_options.include_php_spans = false;
+        } else if (arg == "--otlp-min-span" && i + 1 < argc) {
+            uint64_t ns = 0;
+            if (!parse_duration_ns(argv[++i], ns)) {
+                std::fprintf(stderr, "Invalid --otlp-min-span value (e.g. 0, 100us, 1ms): %s\n",
+                             argv[i]);
+                return 1;
+            }
+            otlp_config.export_options.min_php_span_ns = ns;
+        } else if (arg == "--otlp-max-php-spans" && i + 1 < argc) {
+            uint64_t n = 0;
+            if (!parse_u64_strict(argv[++i], n) || n > std::numeric_limits<uint32_t>::max()) {
+                std::fprintf(stderr, "Invalid --otlp-max-php-spans value: %s\n", argv[i]);
+                return 1;
+            }
+            otlp_config.export_options.max_php_spans = static_cast<uint32_t>(n);
+        } else if (arg == "--otlp-raw-sql") {
+            otlp_config.export_options.include_raw_sql = true;
         } else if (arg == "--quiet") {
             quiet = true;
         } else if (arg == "--list") {
@@ -371,12 +542,54 @@ int main(int argc, char** argv) {
         return run_list(db_path, list_limit);
     }
 
+    // Standard OpenTelemetry environment variable fallbacks when CLI flags are not set.
+    if (!otlp_endpoint_from_cli) {
+        if (const char* env_traces = std::getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
+            env_traces != nullptr && env_traces[0] != '\0') {
+            otlp_config.endpoint_url = env_traces;
+            otlp_config.signal_endpoint = true;
+            otlp_config.endpoint_is_base = false;
+        } else if (const char* env_base = std::getenv("OTEL_EXPORTER_OTLP_ENDPOINT");
+                   env_base != nullptr && env_base[0] != '\0') {
+            otlp_config.endpoint_url = env_base;
+            otlp_config.endpoint_is_base = true;
+        }
+    }
+    if (!otlp_service_from_cli) {
+        if (const char* env_svc = std::getenv("OTEL_SERVICE_NAME");
+            env_svc != nullptr && env_svc[0] != '\0') {
+            otlp_config.export_options.service_name = env_svc;
+            otlp_config.export_options.override_service_name = false;
+        }
+    }
+    if (!otlp_headers_from_cli && !otlp_config.endpoint_url.empty()) {
+        const char* env_hdrs = std::getenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS");
+        if (!env_hdrs || !*env_hdrs) env_hdrs = std::getenv("OTEL_EXPORTER_OTLP_HEADERS");
+        if (env_hdrs && *env_hdrs) {
+            std::string herr;
+            if (!inspectord::parse_otlp_headers_env(env_hdrs, otlp_config.headers, herr)) {
+                std::fprintf(stderr, "Invalid OTLP header environment setting: %s\n", herr.c_str());
+                return 1;
+            }
+        }
+    }
+
+    inspectord::OtlpBridge otlp_bridge;
+    if (!otlp_config.endpoint_url.empty()) {
+        std::string oerr;
+        if (!otlp_bridge.start(otlp_config, oerr)) {
+            std::fprintf(stderr, "Failed to start OTLP bridge: %s\n", oerr.c_str());
+            return 1;
+        }
+    }
+
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
     std::signal(SIGPIPE, SIG_IGN);
 
     inspectord::Storage storage;
     if (!storage.open(db_path)) {
+        otlp_bridge.stop();
         return 1;
     }
 
@@ -388,6 +601,9 @@ int main(int argc, char** argv) {
     server.set_ingest_callback([&](int64_t trace_id,
                                    const inspector::TraceData& trace,
                                    const inspector::AnalysisResult& analysis) {
+        if (otlp_bridge.is_enabled()) {
+            otlp_bridge.enqueue(trace, analysis);
+        }
         if (enable_http) {
             inspectord::StoredTraceSummary summary;
             summary.id = trace_id;
@@ -460,6 +676,7 @@ int main(int argc, char** argv) {
             http_server.set_budget_config(budgets_path, budget_config);
         }
         http_server.set_cleanup_stats_provider([&]() { return server.cleanup_stats(); });
+        http_server.set_otlp_stats_provider([&]() { return otlp_bridge.stats(); });
         server.set_clear_callback([&]() { http_server.clear_pending_sse(); });
         server.set_storage_callback([&](const inspectord::StorageMetrics& metrics,
                                         const inspectord::CleanupStats& cumulative,
@@ -474,12 +691,14 @@ int main(int argc, char** argv) {
     }
 
     if (!server.start(socket_path)) {
+        otlp_bridge.stop();
         return 1;
     }
 
     if (enable_http) {
         if (!http_server.start(http_host, http_port, db_path, ui_dir)) {
             server.stop();
+            otlp_bridge.stop();
             return 1;
         }
         http_thread = std::thread([&]() { http_server.run(g_stop); });
@@ -509,6 +728,15 @@ int main(int argc, char** argv) {
                         budget_config.routes.size(),
                         budget_config.default_assertions.size());
         }
+        if (otlp_bridge.is_enabled()) {
+            const auto os = otlp_bridge.stats();
+            std::printf("otlp bridge: %s (batch=%u, flush=%ums, timeout=%ums, php_spans=%s)\n",
+                        os.endpoint.c_str(),
+                        otlp_config.batch_size,
+                        otlp_config.flush_interval_ms,
+                        otlp_config.timeout_ms,
+                        otlp_config.export_options.include_php_spans ? "on" : "off");
+        }
         if (enable_http) {
             std::printf("inspector UI at http://%s:%u (ui=%s)\n",
                         http_host.c_str(),
@@ -526,6 +754,7 @@ int main(int argc, char** argv) {
     }
     http_server.stop();
     server.stop();
+    otlp_bridge.stop();
 
     if (!quiet) {
         const auto st = server.stats();

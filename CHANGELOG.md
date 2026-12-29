@@ -6,7 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-## [1.0.0-rc.1] - 2026-12-29
+## [1.0.0] - 2026-12-29
+
+First stable release completing the CK01-CK29 roadmap (PHP 8.2-8.5 NTS, Linux x86_64/arm64, `.itrace` v9 with v1-v9 backward compatibility).
 
 ### Added
 

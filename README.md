@@ -64,13 +64,6 @@ Prebuilt Linux `x86_64` binaries (`inspectord`, `inspector-dump`, and PHP `8.2`-
 curl -fsSL https://raw.githubusercontent.com/hohphu8/inspectord/main/scripts/install.sh | sudo bash
 ```
 
-The default installer selects the latest stable release. To test the RC
-after its assets are published, specify the tag explicitly.
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/hohphu8/inspectord/v1.0.0-rc.1/scripts/install.sh | sudo bash -s -- --version v1.0.0-rc.1
-```
-
 Or build and install from a local checkout:
 
 ```bash

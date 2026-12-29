@@ -340,6 +340,38 @@ bool inspector_bridge_request_begin_triggered(bool enabled,
                                               size_t incoming_traceparent_len,
                                               const char *service_name,
                                               size_t service_name_len);
+bool inspector_bridge_request_begin_worker(bool enabled,
+                                           uint8_t mode,
+                                           int64_t start_memory_bytes,
+                                           const inspector_trigger_config_t *cfg,
+                                           const char *uri,
+                                           size_t uri_len,
+                                           const char *header_val,
+                                           size_t header_val_len,
+                                           const char *query_val,
+                                           size_t query_val_len,
+                                           const char *cookie_val,
+                                           size_t cookie_val_len,
+                                           bool distributed_tracing,
+                                           const char *incoming_traceparent,
+                                           size_t incoming_traceparent_len,
+                                           const char *service_name,
+                                           size_t service_name_len,
+                                           uintptr_t initial_fiber_ctx);
+void inspector_bridge_set_pre_begin_frames(const uintptr_t *frames, size_t count);
+void inspector_bridge_close_ancestor_frames(const uintptr_t *ancestors,
+                                            size_t count,
+                                            int64_t memory_bytes,
+                                            uint64_t alloc_bytes,
+                                            uint64_t alloc_count);
+void inspector_bridge_close_fiber_ancestor_frames(uintptr_t fiber_ctx,
+                                                  const uintptr_t *ancestors,
+                                                  size_t count,
+                                                  int64_t memory_bytes,
+                                                  uint64_t alloc_bytes,
+                                                  uint64_t alloc_count);
+void inspector_bridge_reset_request(bool preserve_prepared);
+void inspector_bridge_clear_completed_trace_data(void);
 bool inspector_bridge_trigger_manual(void);
 
 typedef struct inspector_trace_context_view_t {
@@ -362,6 +394,7 @@ bool inspector_bridge_should_propagate_url(const char *url,
                                            size_t url_len,
                                            const char *propagate_hosts);
 void inspector_bridge_request_end(const inspector_request_meta_t *meta);
+bool inspector_bridge_request_end_ex(const inspector_request_meta_t *meta);
 bool inspector_bridge_is_request_active(void);
 
 bool inspector_bridge_is_func_tracing_active(void);

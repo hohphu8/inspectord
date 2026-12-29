@@ -12,6 +12,7 @@ ZEND_TSRMLS_CACHE_EXTERN()
 
 ZEND_BEGIN_MODULE_GLOBALS(inspector)
     bool enabled;
+    bool worker_mode;
     bool memory_enabled;
     bool alloc_tracking;
     char *mode;

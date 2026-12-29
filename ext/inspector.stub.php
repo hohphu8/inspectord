@@ -23,3 +23,14 @@ function inspector_trace_context(): array {}
 function inspector_alloc_stats(): array {}
 
 function inspector_alloc_samples(): array {}
+
+function inspector_begin(
+    string $method = 'WORKER',
+    string $uri = '/',
+    ?string $traceparent = null,
+    ?array $headers = null
+): bool {}
+
+function inspector_flush(): bool {}
+
+function inspector_reset(): void {}

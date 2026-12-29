@@ -4,7 +4,7 @@ PHP_CONFIG ?= $(shell command -v php-config8.4 >/dev/null 2>&1 && echo php-confi
 BUILD_DIR ?= build
 ASAN_BUILD_DIR ?= build-asan
 
-.PHONY: all core ext ext-configure test test-core test-core-asan test-ext test-fpm test-laravel test-laravel-http test-mysqli test-pgsql bench bench-fpm bench-laravel bench-memory doctor demo clean
+.PHONY: all core ext ext-configure test test-core test-core-asan test-ext test-fpm test-laravel test-laravel-http test-mysqli test-pgsql test-worker bench bench-fpm bench-laravel bench-memory doctor demo clean
 
 all: core ext
 
@@ -53,6 +53,9 @@ test-mysqli: all
 
 test-pgsql: all
 	$(PHP) benchmarks/pgsql_run.php
+
+test-worker: all
+	$(PHP) benchmarks/worker_run.php
 
 test: test-core test-core-asan test-ext
 

@@ -261,23 +261,25 @@ void inspector_bridge_request_begin(bool enabled, uint8_t mode, int64_t start_me
     g_runtime.on_request_begin(enabled, to_cpp_mode(mode), start_memory_bytes);
 }
 
-bool inspector_bridge_request_begin_triggered(bool enabled,
-                                              uint8_t mode,
-                                              int64_t start_memory_bytes,
-                                              const inspector_trigger_config_t *cfg,
-                                              const char *uri,
-                                              size_t uri_len,
-                                              const char *header_val,
-                                              size_t header_val_len,
-                                              const char *query_val,
-                                              size_t query_val_len,
-                                              const char *cookie_val,
-                                              size_t cookie_val_len,
-                                              bool distributed_tracing,
-                                              const char *incoming_traceparent,
-                                              size_t incoming_traceparent_len,
-                                              const char *service_name,
-                                              size_t service_name_len) {
+static bool bridge_request_begin_triggered_impl(bool enabled,
+                                                uint8_t mode,
+                                                int64_t start_memory_bytes,
+                                                const inspector_trigger_config_t *cfg,
+                                                const char *uri,
+                                                size_t uri_len,
+                                                const char *header_val,
+                                                size_t header_val_len,
+                                                const char *query_val,
+                                                size_t query_val_len,
+                                                const char *cookie_val,
+                                                size_t cookie_val_len,
+                                                bool distributed_tracing,
+                                                const char *incoming_traceparent,
+                                                size_t incoming_traceparent_len,
+                                                const char *service_name,
+                                                size_t service_name_len,
+                                                bool preserve_prepared,
+                                                uintptr_t initial_fiber_ctx) {
     inspector::TriggerConfig cpp_cfg{};
     if (cfg != nullptr) {
         if (cfg->mode != nullptr && cfg->mode[0] != '\0') {
@@ -325,7 +327,131 @@ bool inspector_bridge_request_begin_triggered(bool enabled,
                                                 make_sv(cookie_val, cookie_val_len),
                                                 distributed_tracing,
                                                 make_sv(incoming_traceparent, incoming_traceparent_len),
-                                                make_sv(service_name, service_name_len));
+                                                make_sv(service_name, service_name_len),
+                                                preserve_prepared,
+                                                initial_fiber_ctx);
+}
+
+bool inspector_bridge_request_begin_triggered(bool enabled,
+                                              uint8_t mode,
+                                              int64_t start_memory_bytes,
+                                              const inspector_trigger_config_t *cfg,
+                                              const char *uri,
+                                              size_t uri_len,
+                                              const char *header_val,
+                                              size_t header_val_len,
+                                              const char *query_val,
+                                              size_t query_val_len,
+                                              const char *cookie_val,
+                                              size_t cookie_val_len,
+                                              bool distributed_tracing,
+                                              const char *incoming_traceparent,
+                                              size_t incoming_traceparent_len,
+                                              const char *service_name,
+                                              size_t service_name_len) {
+    return bridge_request_begin_triggered_impl(enabled,
+                                               mode,
+                                               start_memory_bytes,
+                                               cfg,
+                                               uri,
+                                               uri_len,
+                                               header_val,
+                                               header_val_len,
+                                               query_val,
+                                               query_val_len,
+                                               cookie_val,
+                                               cookie_val_len,
+                                               distributed_tracing,
+                                               incoming_traceparent,
+                                               incoming_traceparent_len,
+                                               service_name,
+                                               service_name_len,
+                                               false,
+                                               0);
+}
+
+bool inspector_bridge_request_begin_worker(bool enabled,
+                                           uint8_t mode,
+                                           int64_t start_memory_bytes,
+                                           const inspector_trigger_config_t *cfg,
+                                           const char *uri,
+                                           size_t uri_len,
+                                           const char *header_val,
+                                           size_t header_val_len,
+                                           const char *query_val,
+                                           size_t query_val_len,
+                                           const char *cookie_val,
+                                           size_t cookie_val_len,
+                                           bool distributed_tracing,
+                                           const char *incoming_traceparent,
+                                           size_t incoming_traceparent_len,
+                                           const char *service_name,
+                                           size_t service_name_len,
+                                           uintptr_t initial_fiber_ctx) {
+    return bridge_request_begin_triggered_impl(enabled,
+                                               mode,
+                                               start_memory_bytes,
+                                               cfg,
+                                               uri,
+                                               uri_len,
+                                               header_val,
+                                               header_val_len,
+                                               query_val,
+                                               query_val_len,
+                                               cookie_val,
+                                               cookie_val_len,
+                                               distributed_tracing,
+                                               incoming_traceparent,
+                                               incoming_traceparent_len,
+                                               service_name,
+                                               service_name_len,
+                                               true,
+                                               initial_fiber_ctx);
+}
+
+void inspector_bridge_set_pre_begin_frames(const uintptr_t *frames, size_t count) {
+    if (frames == nullptr || count == 0) {
+        g_runtime.set_pre_begin_frames({});
+        return;
+    }
+    g_runtime.set_pre_begin_frames(std::span<const uintptr_t>(frames, count));
+}
+
+void inspector_bridge_close_ancestor_frames(const uintptr_t *ancestors,
+                                            size_t count,
+                                            int64_t memory_bytes,
+                                            uint64_t alloc_bytes,
+                                            uint64_t alloc_count) {
+    if (ancestors == nullptr || count == 0) {
+        return;
+    }
+    g_runtime.close_ancestor_frames(
+        std::span<const uintptr_t>(ancestors, count), memory_bytes, alloc_bytes, alloc_count);
+}
+
+void inspector_bridge_close_fiber_ancestor_frames(uintptr_t fiber_ctx,
+                                                  const uintptr_t *ancestors,
+                                                  size_t count,
+                                                  int64_t memory_bytes,
+                                                  uint64_t alloc_bytes,
+                                                  uint64_t alloc_count) {
+    if (ancestors == nullptr || count == 0) {
+        return;
+    }
+    g_runtime.close_fiber_ancestor_frames(
+        fiber_ctx,
+        std::span<const uintptr_t>(ancestors, count),
+        memory_bytes,
+        alloc_bytes,
+        alloc_count);
+}
+
+void inspector_bridge_reset_request(bool preserve_prepared) {
+    g_runtime.reset_active_request(preserve_prepared);
+}
+
+void inspector_bridge_clear_completed_trace_data(void) {
+    g_runtime.clear_completed_trace_data();
 }
 
 bool inspector_bridge_trigger_manual(void) {
@@ -433,6 +559,10 @@ bool inspector_bridge_should_propagate_url(const char *url,
 }
 
 void inspector_bridge_request_end(const inspector_request_meta_t *meta) {
+    (void)inspector_bridge_request_end_ex(meta);
+}
+
+bool inspector_bridge_request_end_ex(const inspector_request_meta_t *meta) {
     inspector::RequestMeta cpp_meta{};
     if (meta != nullptr) {
         if (meta->method != nullptr) {
@@ -454,6 +584,7 @@ void inspector_bridge_request_end(const inspector_request_meta_t *meta) {
         cpp_meta.socket_timeout_ms = meta->socket_timeout_ms;
     }
     g_runtime.on_request_end(cpp_meta);
+    return g_runtime.last_request_emitted();
 }
 
 bool inspector_bridge_is_request_active(void) {

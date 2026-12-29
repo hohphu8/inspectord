@@ -9,6 +9,7 @@
 #include "SAPI.h"
 #include "ext/standard/info.h"
 #include "Zend/zend_exceptions.h"
+#include "Zend/zend_fibers.h"
 #include "Zend/zend_observer.h"
 #include "Zend/zend_weakrefs.h"
 #include "php_inspector.h"
@@ -22,11 +23,21 @@ ZEND_DECLARE_MODULE_GLOBALS(inspector)
 
 static bool g_observer_registered = false;
 static bool g_in_internal_probe = false;
+static bool g_session_tracking = false;
+static bool g_tracked_from_rinit = false;
+static bool g_worker_managed = false;
+static bool g_worker_trace_open = false;
+static bool g_job_had_fatal = false;
+static size_t g_worker_peak_mem = 0;
+static size_t g_worker_start_proc_peak = 0;
+static char g_worker_method[64] = "WORKER";
+static char g_worker_uri[2048] = "/";
 static bool g_req_active = false;
 static bool g_req_memory_enabled = false;
 static bool g_req_alloc_enabled = false;
 static zend_mm_heap *g_mm_heap = NULL;
 static bool g_mm_installed = false;
+static bool g_mm_peak_only = false;
 static uint64_t g_alloc_bytes = 0;
 static uint64_t g_alloc_count = 0;
 static uint64_t g_freed_bytes = 0;
@@ -83,6 +94,7 @@ static size_t g_mysqli_reap_cap = 0;
 typedef struct inspector_pgsql_async_entry_t {
     uint64_t start_ns;
     uint8_t op;
+    bool record_query;
     char *sql;
     size_t sql_len;
     char *stmt_name;
@@ -119,6 +131,7 @@ typedef struct inspector_pgsql_frame_t {
     zend_object *conn_obj;
     uint8_t kind;
     uint8_t op;
+    bool record_query;
     uint32_t sql_arg_num;
     uint32_t name_arg_num;
     bool deferred_sql;
@@ -175,6 +188,7 @@ typedef struct inspector_redis_frame_t {
     zend_fiber *fiber;
     uint8_t client;
     uint8_t lookup_mode; /* 0=none, 1=value (GET/HGET), 2=exists (EXISTS/SISMEMBER), 3=multi (MGET/HMGET) */
+    bool record_span;
     bool is_exec;
     bool is_predis_batch;
     bool is_predis_raw;
@@ -273,6 +287,8 @@ typedef struct inspector_curl_hdr_state_t {
     zend_string **headers;
     size_t header_count;
     zend_string *url;
+    uint64_t attached_mh_id;
+    bool multi_started;
     bool injected;
     bool headers_unknown;
     bool url_unknown;
@@ -603,7 +619,7 @@ static void inspector_pgsql_conn_drain_async(inspector_pgsql_conn_t *conn,
     conn->last_reaped_qidx = -1;
     while (cur != NULL) {
         inspector_pgsql_async_entry_t *next = cur->next;
-        if (finalize && cur->sql != NULL && cur->sql_len > 0 &&
+        if (finalize && cur->record_query && cur->sql != NULL && cur->sql_len > 0 &&
             (cur->op != INSPECTOR_QUERY_OP_ASYNC_PREPARE || is_error)) {
             const uint64_t end_ns = inspector_bridge_current_request_offset_ns();
             uint8_t flags = INSPECTOR_QUERY_FLAG_PGSQL | INSPECTOR_QUERY_FLAG_ASYNC;
@@ -627,6 +643,44 @@ static void inspector_pgsql_conn_drain_async(inspector_pgsql_conn_t *conn,
     }
 }
 
+static void inspector_pgsql_conn_detach_job(inspector_pgsql_conn_t *conn, bool finalize)
+{
+    if (conn == NULL) {
+        return;
+    }
+    conn->last_reaped_qidx = -1;
+    inspector_pgsql_async_entry_t *cur = conn->async_head;
+    while (cur != NULL) {
+        if (finalize && cur->record_query && cur->sql != NULL && cur->sql_len > 0 &&
+            cur->op != INSPECTOR_QUERY_OP_ASYNC_PREPARE) {
+            const uint64_t end_ns = inspector_bridge_current_request_offset_ns();
+            const uint8_t flags = INSPECTOR_QUERY_FLAG_PGSQL | INSPECTOR_QUERY_FLAG_ASYNC;
+            (void)inspector_bridge_record_query(cur->start_ns,
+                                                end_ns,
+                                                cur->op,
+                                                cur->sql,
+                                                cur->sql_len,
+                                                cur->origin_file,
+                                                cur->origin_file_len,
+                                                cur->origin_line,
+                                                cur->origin_func,
+                                                cur->origin_func_len,
+                                                flags);
+        }
+        /* Keep pending libpq async metadata (prepare/DEALLOCATE) across job boundaries
+         * without emitting any query span or timestamp from the previous job. */
+        cur->record_query = false;
+        cur->start_ns = 0;
+        free(cur->origin_file);
+        cur->origin_file = NULL;
+        cur->origin_file_len = 0;
+        free(cur->origin_func);
+        cur->origin_func = NULL;
+        cur->origin_func_len = 0;
+        cur = cur->next;
+    }
+}
+
 static void inspector_pgsql_conn_dtor(zval *zv)
 {
     if (Z_TYPE_P(zv) == IS_PTR && Z_PTR_P(zv) != NULL) {
@@ -639,6 +693,20 @@ static void inspector_pgsql_conn_dtor(zval *zv)
         free(conn);
         Z_PTR_P(zv) = NULL;
     }
+}
+
+static void inspector_drain_pgsql_async_all(bool finalize)
+{
+    if (!g_pgsql_conns_init) {
+        return;
+    }
+    zval *zv;
+    ZEND_HASH_FOREACH_VAL(&g_pgsql_conns, zv) {
+        if (Z_TYPE_P(zv) == IS_PTR && Z_PTR_P(zv) != NULL) {
+            inspector_pgsql_conn_t *conn = (inspector_pgsql_conn_t *)Z_PTR_P(zv);
+            inspector_pgsql_conn_detach_job(conn, finalize);
+        }
+    } ZEND_HASH_FOREACH_END();
 }
 
 static void inspector_clear_pgsql_conns(bool finalize)
@@ -1179,6 +1247,12 @@ static void inspector_on_fcall_begin(zend_execute_data *ex)
 
     const bool is_internal = (func->type == ZEND_INTERNAL_FUNCTION);
     const uint8_t flags = is_internal ? INSPECTOR_FLAG_INTERNAL : INSPECTOR_FLAG_NONE;
+    if (UNEXPECTED(g_worker_trace_open)) {
+        const size_t cur_mem = zend_memory_usage(0);
+        if (cur_mem > g_worker_peak_mem) {
+            g_worker_peak_mem = cur_mem;
+        }
+    }
 
     /* For userland functions and closures, op_array.opcodes is unique per
      * declaration and remains stable for the request/OPcache lifetime, avoiding
@@ -1386,6 +1460,12 @@ static void inspector_on_fcall_end(zend_execute_data *ex, zval *retval)
     if (UNEXPECTED(g_curl_cb_depth > 0)) {
         inspector_check_curl_multi_callback_end(ex, retval);
     }
+    if (UNEXPECTED(g_worker_trace_open)) {
+        const size_t cur_mem = zend_memory_usage(0);
+        if (cur_mem > g_worker_peak_mem) {
+            g_worker_peak_mem = cur_mem;
+        }
+    }
     const uint8_t extra_flags = (EG(exception) != NULL)
         ? INSPECTOR_FLAG_UNWOUND
         : INSPECTOR_FLAG_NONE;
@@ -1401,7 +1481,8 @@ static inline void inspector_mm_legacy_resume(void);
 
 static void *inspector_mm_alloc(size_t size ZEND_FILE_LINE_DC ZEND_FILE_LINE_ORIG_DC)
 {
-    const size_t before = zend_memory_usage(0);
+    const bool peak_only = g_mm_peak_only;
+    const size_t before = peak_only ? 0 : zend_memory_usage(0);
 #if PHP_VERSION_ID < 80400
     zend_mm_set_custom_handlers(g_mm_heap, NULL, NULL, NULL);
 #endif
@@ -1411,10 +1492,15 @@ static void *inspector_mm_alloc(size_t size ZEND_FILE_LINE_DC ZEND_FILE_LINE_ORI
 #endif
     if (EXPECTED(ptr != NULL)) {
         const size_t after = zend_memory_usage(0);
-        if (EXPECTED(after > before)) {
-            g_alloc_bytes += (uint64_t)(after - before);
+        if (UNEXPECTED(g_worker_trace_open) && after > g_worker_peak_mem) {
+            g_worker_peak_mem = after;
         }
-        ++g_alloc_count;
+        if (!peak_only) {
+            if (EXPECTED(after > before)) {
+                g_alloc_bytes += (uint64_t)(after - before);
+            }
+            ++g_alloc_count;
+        }
     }
     return ptr;
 }
@@ -1422,6 +1508,10 @@ static void *inspector_mm_alloc(size_t size ZEND_FILE_LINE_DC ZEND_FILE_LINE_ORI
 static void inspector_mm_free(void *ptr ZEND_FILE_LINE_DC ZEND_FILE_LINE_ORIG_DC)
 {
     if (UNEXPECTED(ptr == NULL)) {
+        return;
+    }
+    if (g_mm_peak_only) {
+        _zend_mm_free(g_mm_heap, ptr ZEND_FILE_LINE_RELAY_CC ZEND_FILE_LINE_ORIG_RELAY_CC);
         return;
     }
     const size_t before = zend_memory_usage(0);
@@ -1438,7 +1528,8 @@ static void *inspector_mm_realloc(void *ptr, size_t size ZEND_FILE_LINE_DC ZEND_
     if (UNEXPECTED(ptr == NULL)) {
         return inspector_mm_alloc(size ZEND_FILE_LINE_RELAY_CC ZEND_FILE_LINE_ORIG_RELAY_CC);
     }
-    const size_t before = zend_memory_usage(0);
+    const bool peak_only = g_mm_peak_only;
+    const size_t before = peak_only ? 0 : zend_memory_usage(0);
 #if PHP_VERSION_ID < 80400
     zend_mm_set_custom_handlers(g_mm_heap, NULL, NULL, NULL);
 #endif
@@ -1447,12 +1538,17 @@ static void *inspector_mm_realloc(void *ptr, size_t size ZEND_FILE_LINE_DC ZEND_
     inspector_mm_legacy_resume();
 #endif
     const size_t after = zend_memory_usage(0);
-    if (after > before) {
-        g_alloc_bytes += (uint64_t)(after - before);
-        ++g_alloc_count;
-    } else if (before > after) {
-        g_freed_bytes += (uint64_t)(before - after);
-        ++g_free_count;
+    if (UNEXPECTED(g_worker_trace_open) && after > g_worker_peak_mem) {
+        g_worker_peak_mem = after;
+    }
+    if (!peak_only) {
+        if (after > before) {
+            g_alloc_bytes += (uint64_t)(after - before);
+            ++g_alloc_count;
+        } else if (before > after) {
+            g_freed_bytes += (uint64_t)(before - after);
+            ++g_free_count;
+        }
     }
     return out;
 }
@@ -1483,6 +1579,7 @@ static void inspector_mm_shutdown(bool full_shutdown, bool silent)
 {
     zend_mm_heap *heap = g_mm_heap;
     g_mm_installed = false;
+    g_mm_peak_only = false;
     g_mm_heap = NULL;
     g_req_alloc_enabled = false;
     if (heap != NULL) {
@@ -1492,9 +1589,10 @@ static void inspector_mm_shutdown(bool full_shutdown, bool silent)
 }
 #endif
 
-static bool inspector_mm_install(void)
+static bool inspector_mm_install(bool peak_only)
 {
     if (g_mm_installed) {
+        g_mm_peak_only = peak_only;
         return true;
     }
     if (!is_zend_mm()) {
@@ -1510,6 +1608,7 @@ static bool inspector_mm_install(void)
     g_freed_bytes = 0;
     g_free_count = 0;
     g_alloc_start_mem = (int64_t)zend_memory_usage(0);
+    g_mm_peak_only = peak_only;
     g_mm_installed = true;
 #if PHP_VERSION_ID >= 80400
     zend_mm_set_custom_handlers_ex(
@@ -1533,11 +1632,13 @@ static void inspector_mm_uninstall(void)
 {
     if (!g_mm_installed || g_mm_heap == NULL) {
         g_mm_installed = false;
+        g_mm_peak_only = false;
         g_mm_heap = NULL;
         return;
     }
     zend_mm_heap *heap = g_mm_heap;
     g_mm_installed = false;
+    g_mm_peak_only = false;
     g_mm_heap = NULL;
     if (zend_mm_is_custom_heap(heap)) {
         void *(*cur_alloc)(size_t ZEND_FILE_LINE_DC ZEND_FILE_LINE_ORIG_DC) = NULL;
@@ -1574,6 +1675,9 @@ static void inspector_on_fcall_begin_mem(zend_execute_data *ex)
     }
 
     const int64_t mem_bytes = (int64_t)zend_memory_usage(0);
+    if (UNEXPECTED(g_worker_trace_open) && mem_bytes > 0 && (size_t)mem_bytes > g_worker_peak_mem) {
+        g_worker_peak_mem = (size_t)mem_bytes;
+    }
     const bool track_alloc = g_req_alloc_enabled;
     const uint64_t alloc_bytes = track_alloc ? g_alloc_bytes : 0;
     const uint64_t alloc_count = track_alloc ? g_alloc_count : 0;
@@ -1647,6 +1751,9 @@ static void inspector_on_fcall_end_mem(zend_execute_data *ex, zval *retval)
         inspector_check_curl_multi_callback_end(ex, retval);
     }
     const int64_t mem_bytes = (int64_t)zend_memory_usage(0);
+    if (UNEXPECTED(g_worker_trace_open) && mem_bytes > 0 && (size_t)mem_bytes > g_worker_peak_mem) {
+        g_worker_peak_mem = (size_t)mem_bytes;
+    }
     const uint8_t extra_flags = (EG(exception) != NULL)
         ? INSPECTOR_FLAG_UNWOUND
         : INSPECTOR_FLAG_NONE;
@@ -2204,6 +2311,12 @@ static void inspector_error_cb(int type,
                                zend_string *message)
 {
     const int base_type = type & ~E_DONT_BAIL;
+    if (g_req_active &&
+        (base_type == E_ERROR || base_type == E_PARSE || base_type == E_CORE_ERROR ||
+         base_type == E_COMPILE_ERROR || base_type == E_USER_ERROR ||
+         base_type == E_RECOVERABLE_ERROR)) {
+        g_job_had_fatal = true;
+    }
     if (INSPECTOR_G(enabled) && inspector_bridge_is_request_active() &&
         (base_type == E_USER_ERROR || base_type == E_RECOVERABLE_ERROR)) {
         const char *fstr = (error_filename != NULL) ? ZSTR_VAL(error_filename) : "";
@@ -3115,7 +3228,7 @@ static void inspector_mysqli_prepare_begin_common(zend_execute_data *ex,
                                                   zend_object *stmt_obj,
                                                   uint32_t sql_arg_num)
 {
-    if (UNEXPECTED(!g_req_active)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
     zend_string *sql = NULL;
@@ -3202,7 +3315,7 @@ static void inspector_mysqli_prepare_end_common(zend_execute_data *ex,
                                                 zval *retval,
                                                 bool check_stmt_errno)
 {
-    if (UNEXPECTED(!g_req_active)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
     inspector_mysqli_prep_frame_t frame = {0};
@@ -3877,17 +3990,17 @@ static bool inspector_pgsql_result_is_error(zval *res_zv)
 
 static void inspector_on_pg_connect_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
 }
 
 static void inspector_on_pg_connect_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
     if (EG(exception) == NULL && retval != NULL) {
@@ -3901,17 +4014,17 @@ static void inspector_on_pg_connect_end(zend_execute_data *ex, zval *retval)
             }
         }
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
 }
 
 static void inspector_on_pg_close_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
     inspector_pgsql_frame_t frame;
@@ -3925,7 +4038,7 @@ static void inspector_on_pg_close_begin(zend_execute_data *ex)
 
 static void inspector_on_pg_close_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
     inspector_pgsql_frame_t frame = {0};
@@ -3940,7 +4053,7 @@ static void inspector_on_pg_close_end(zend_execute_data *ex, zval *retval)
                 inspector_pgsql_conn_t *conn = inspector_pgsql_conn_find_by_wkey(wkey);
                 if (conn != NULL) {
                     conn->finalizing_clear = true;
-                    inspector_pgsql_conn_drain_async(conn, true, false);
+                    inspector_pgsql_conn_drain_async(conn, g_req_active, false);
                     if (g_pgsql_default_conn_wkey == wkey) {
                         g_pgsql_default_conn_wkey = 0;
                     }
@@ -3949,7 +4062,7 @@ static void inspector_on_pg_close_end(zend_execute_data *ex, zval *retval)
             }
         }
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
 }
@@ -3958,15 +4071,15 @@ static void inspector_on_pg_close_end(zend_execute_data *ex, zval *retval)
  * A successful reset also loses all prepared statements on this session. */
 static void inspector_on_pg_session_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
 }
 
 static void inspector_on_pg_session_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
     if (EG(exception) == NULL && retval != NULL) {
         zval *rv = retval;
         ZVAL_DEREF(rv);
@@ -3974,7 +4087,7 @@ static void inspector_on_pg_session_end(zend_execute_data *ex, zval *retval)
             zend_object *obj = inspector_extract_obj_arg_at(ex, 1, "PgSql\\Connection");
             inspector_pgsql_conn_t *conn = obj ? inspector_pgsql_resolve_conn(obj, false) : NULL;
             if (conn != NULL) {
-                inspector_pgsql_conn_drain_async(conn, true, false);
+                inspector_pgsql_conn_drain_async(conn, g_req_active, false);
                 if (zend_string_equals_literal_ci(ex->func->common.function_name,
                                                   "pg_connection_reset")) {
                     zend_hash_clean(&conn->stmts);
@@ -3982,17 +4095,18 @@ static void inspector_on_pg_session_end(zend_execute_data *ex, zval *retval)
             }
         }
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
 }
 
 static void inspector_pg_sync_query_begin(zend_execute_data *ex, uint8_t op, bool has_params_arg)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    const bool record = g_req_active;
+    if (record && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
     const uint32_t nargs = ZEND_CALL_NUM_ARGS(ex);
@@ -4046,38 +4160,42 @@ static void inspector_pg_sync_query_begin(zend_execute_data *ex, uint8_t op, boo
         return;
     }
 
-    const char *origin_file = NULL;
-    size_t origin_file_len = 0;
-    uint32_t origin_line = 0;
-    char func_buf[256];
-    size_t func_len = 0;
-    inspector_resolve_origin(
-        ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
-
     inspector_pgsql_frame_t frame;
     memset(&frame, 0, sizeof(frame));
     frame.ex = ex;
     frame.conn_obj = conn_obj;
     frame.kind = INSPECTOR_PG_FRAME_SYNC_QUERY;
     frame.op = op;
+    frame.record_query = record;
     frame.sql_arg_num = sql_arg_num;
     frame.deferred_sql = deferred_sql;
     if (!inspector_pgsql_frame_push(&frame)) {
-        inspector_bridge_record_dropped_query();
+        if (record) {
+            inspector_bridge_record_dropped_query();
+        }
         return;
     }
-    inspector_bridge_pdo_query_begin((uintptr_t)ex,
-                                     op,
-                                     sql,
-                                     sql_len,
-                                     0,
-                                     origin_file,
-                                     origin_file_len,
-                                     origin_line,
-                                     func_buf,
-                                     func_len,
-                                     INSPECTOR_QUERY_FLAG_PGSQL,
-                                     deferred_sql);
+    if (record) {
+        const char *origin_file = NULL;
+        size_t origin_file_len = 0;
+        uint32_t origin_line = 0;
+        char func_buf[256];
+        size_t func_len = 0;
+        inspector_resolve_origin(
+            ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+        inspector_bridge_pdo_query_begin((uintptr_t)ex,
+                                         op,
+                                         sql,
+                                         sql_len,
+                                         0,
+                                         origin_file,
+                                         origin_file_len,
+                                         origin_line,
+                                         func_buf,
+                                         func_len,
+                                         INSPECTOR_QUERY_FLAG_PGSQL,
+                                         deferred_sql);
+    }
 }
 
 static void inspector_on_pg_query_begin(zend_execute_data *ex)
@@ -4092,7 +4210,7 @@ static void inspector_on_pg_query_params_begin(zend_execute_data *ex)
 
 static void inspector_on_pg_sync_query_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
     inspector_pgsql_frame_t frame = {0};
@@ -4110,7 +4228,7 @@ static void inspector_on_pg_sync_query_end(zend_execute_data *ex, zval *retval)
     const char *resolved_sql = NULL;
     size_t resolved_sql_len = 0;
     char fallback_buf[256];
-    if (have_frame) {
+    if (have_frame && frame.record_query) {
         if (frame.kind == INSPECTOR_PG_FRAME_SYNC_QUERY && frame.deferred_sql) {
             inspector_extract_string_arg_at(
                 ex, frame.sql_arg_num, &resolved_sql, &resolved_sql_len, NULL);
@@ -4133,8 +4251,10 @@ static void inspector_on_pg_sync_query_end(zend_execute_data *ex, zval *retval)
     }
 
     if (have_frame) {
-        (void)inspector_bridge_pdo_query_end(
-            (uintptr_t)ex, is_error, resolved_sql, resolved_sql_len, false);
+        if (frame.record_query && g_req_active) {
+            (void)inspector_bridge_pdo_query_end(
+                (uintptr_t)ex, is_error, resolved_sql, resolved_sql_len, false);
+        }
         /* A server error (false) also drains an earlier async result.
          * An argument exception does not. Preserve nested sends from a PHP error handler. */
         if (EG(exception) == NULL && retval != NULL) {
@@ -4148,22 +4268,22 @@ static void inspector_on_pg_sync_query_end(zend_execute_data *ex, zval *retval)
                 }
             }
             if (conn != NULL && conn->dispatch_id == frame.dispatch_id) {
-                inspector_pgsql_conn_drain_async(conn, true, false);
+                inspector_pgsql_conn_drain_async(conn, frame.record_query && g_req_active, false);
             }
         }
     }
 
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
 }
 
 static void inspector_on_pg_prepare_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
     const uint32_t nargs = ZEND_CALL_NUM_ARGS(ex);
@@ -4223,6 +4343,7 @@ static void inspector_on_pg_prepare_begin(zend_execute_data *ex)
     frame.conn_obj = conn_obj;
     frame.kind = INSPECTOR_PG_FRAME_SYNC_PREPARE;
     frame.op = INSPECTOR_QUERY_OP_PREPARE;
+    frame.record_query = g_req_active;
     frame.name_arg_num = name_arg_num;
     frame.sql_arg_num = sql_arg_num;
     frame.deferred_name = deferred_name;
@@ -4250,7 +4371,7 @@ static void inspector_on_pg_prepare_begin(zend_execute_data *ex)
 
 static void inspector_on_pg_prepare_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
     inspector_pgsql_frame_t frame = {0};
@@ -4282,13 +4403,13 @@ static void inspector_on_pg_prepare_end(zend_execute_data *ex, zval *retval)
         }
         inspector_pgsql_conn_t *conn = inspector_pgsql_resolve_conn(frame.conn_obj, !is_error);
         if (EG(exception) == NULL && retval != NULL && conn && conn->dispatch_id == frame.dispatch_id) {
-            inspector_pgsql_conn_drain_async(conn, true, false);
+            inspector_pgsql_conn_drain_async(conn, frame.record_query && g_req_active, false);
         }
         if (!is_error) {
             if (sql != NULL && sql_len > 0) {
                 inspector_pgsql_stmt_set(conn, name, name_len, sql, sql_len);
             }
-        } else if (sql != NULL && sql_len > 0) {
+        } else if (frame.record_query && g_req_active && sql != NULL && sql_len > 0) {
             const uint64_t end_ns = inspector_bridge_current_request_offset_ns();
             (void)inspector_bridge_record_query(
                 frame.start_ns,
@@ -4305,17 +4426,18 @@ static void inspector_on_pg_prepare_end(zend_execute_data *ex, zval *retval)
         }
         inspector_pgsql_frame_free_fields(&frame);
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
 }
 
 static void inspector_on_pg_execute_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    const bool record = g_req_active;
+    if (record && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
     const uint32_t nargs = ZEND_CALL_NUM_ARGS(ex);
@@ -4343,31 +4465,25 @@ static void inspector_on_pg_execute_begin(zend_execute_data *ex)
     const char *sql = NULL;
     size_t sql_len = 0;
     char fallback_buf[256];
-    if (!inspector_extract_string_arg_at(ex, name_arg_num, &stmt_name, &stmt_name_len, NULL)) {
-        if (!inspector_has_deferred_sql_arg(ex, name_arg_num)) {
-            return;
-        }
-        deferred_name = true;
-    } else {
-        inspector_pgsql_conn_t *conn = inspector_pgsql_resolve_conn(conn_obj, false);
-        const char *found = inspector_pgsql_stmt_get(conn, stmt_name, stmt_name_len);
-        if (found != NULL) {
-            sql = found;
-            sql_len = strlen(found);
+    if (record) {
+        if (!inspector_extract_string_arg_at(ex, name_arg_num, &stmt_name, &stmt_name_len, NULL)) {
+            if (!inspector_has_deferred_sql_arg(ex, name_arg_num)) {
+                return;
+            }
+            deferred_name = true;
         } else {
-            sql_len = inspector_pgsql_format_fallback_exec_sql(
-                stmt_name, stmt_name_len, fallback_buf, sizeof(fallback_buf));
-            sql = fallback_buf;
+            inspector_pgsql_conn_t *conn = inspector_pgsql_resolve_conn(conn_obj, false);
+            const char *found = inspector_pgsql_stmt_get(conn, stmt_name, stmt_name_len);
+            if (found != NULL) {
+                sql = found;
+                sql_len = strlen(found);
+            } else {
+                sql_len = inspector_pgsql_format_fallback_exec_sql(
+                    stmt_name, stmt_name_len, fallback_buf, sizeof(fallback_buf));
+                sql = fallback_buf;
+            }
         }
     }
-
-    const char *origin_file = NULL;
-    size_t origin_file_len = 0;
-    uint32_t origin_line = 0;
-    char func_buf[256];
-    size_t func_len = 0;
-    inspector_resolve_origin(
-        ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
 
     inspector_pgsql_frame_t frame;
     memset(&frame, 0, sizeof(frame));
@@ -4375,32 +4491,45 @@ static void inspector_on_pg_execute_begin(zend_execute_data *ex)
     frame.conn_obj = conn_obj;
     frame.kind = INSPECTOR_PG_FRAME_SYNC_EXECUTE;
     frame.op = INSPECTOR_QUERY_OP_EXECUTE;
+    frame.record_query = record;
     frame.name_arg_num = name_arg_num;
     frame.deferred_name = deferred_name;
     if (!inspector_pgsql_frame_push(&frame)) {
-        inspector_bridge_record_dropped_query();
+        if (record) {
+            inspector_bridge_record_dropped_query();
+        }
         return;
     }
-    inspector_bridge_pdo_query_begin((uintptr_t)ex,
-                                     INSPECTOR_QUERY_OP_EXECUTE,
-                                     sql,
-                                     sql_len,
-                                     0,
-                                     origin_file,
-                                     origin_file_len,
-                                     origin_line,
-                                     func_buf,
-                                     func_len,
-                                     INSPECTOR_QUERY_FLAG_PGSQL,
-                                     deferred_name);
+    if (record) {
+        const char *origin_file = NULL;
+        size_t origin_file_len = 0;
+        uint32_t origin_line = 0;
+        char func_buf[256];
+        size_t func_len = 0;
+        inspector_resolve_origin(
+            ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+        inspector_bridge_pdo_query_begin((uintptr_t)ex,
+                                         INSPECTOR_QUERY_OP_EXECUTE,
+                                         sql,
+                                         sql_len,
+                                         0,
+                                         origin_file,
+                                         origin_file_len,
+                                         origin_line,
+                                         func_buf,
+                                         func_len,
+                                         INSPECTOR_QUERY_FLAG_PGSQL,
+                                         deferred_name);
+    }
 }
 
 static void inspector_pg_async_send_begin(zend_execute_data *ex, uint8_t op)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    const bool record = g_req_active;
+    if (record && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
     zend_object *conn_obj = inspector_extract_obj_arg_at(ex, 1, "PgSql\\Connection");
@@ -4467,25 +4596,18 @@ static void inspector_pg_async_send_begin(zend_execute_data *ex, uint8_t op)
         }
     }
 
-    const char *origin_file = NULL;
-    size_t origin_file_len = 0;
-    uint32_t origin_line = 0;
-    char func_buf[256];
-    size_t func_len = 0;
-    inspector_resolve_origin(
-        ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
-
     inspector_pgsql_frame_t frame;
     memset(&frame, 0, sizeof(frame));
     frame.ex = ex;
     frame.conn_obj = conn_obj;
     frame.kind = INSPECTOR_PG_FRAME_ASYNC_SEND;
     frame.op = op;
+    frame.record_query = record;
     frame.name_arg_num = name_arg_num;
     frame.sql_arg_num = sql_arg_num;
     frame.deferred_name = deferred_name;
     frame.deferred_sql = deferred_sql;
-    frame.start_ns = inspector_bridge_current_request_offset_ns();
+    frame.start_ns = record ? inspector_bridge_current_request_offset_ns() : 0;
     if (sql != NULL && sql_len > 0) {
         sql_len = inspector_sql_capture_len(sql_len);
         frame.sql = inspector_dup_cstr(sql, sql_len);
@@ -4495,15 +4617,26 @@ static void inspector_pg_async_send_begin(zend_execute_data *ex, uint8_t op)
         frame.stmt_name = inspector_dup_cstr(stmt_name, stmt_name_len);
         frame.stmt_name_len = (frame.stmt_name != NULL) ? stmt_name_len : 0;
     }
-    frame.origin_file = inspector_dup_cstr(origin_file, origin_file_len);
-    frame.origin_file_len = (frame.origin_file != NULL) ? origin_file_len : 0;
-    frame.origin_line = origin_line;
-    frame.origin_func = inspector_dup_cstr(func_buf, func_len);
-    frame.origin_func_len = (frame.origin_func != NULL) ? func_len : 0;
+    if (record) {
+        const char *origin_file = NULL;
+        size_t origin_file_len = 0;
+        uint32_t origin_line = 0;
+        char func_buf[256];
+        size_t func_len = 0;
+        inspector_resolve_origin(
+            ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+        frame.origin_file = inspector_dup_cstr(origin_file, origin_file_len);
+        frame.origin_file_len = (frame.origin_file != NULL) ? origin_file_len : 0;
+        frame.origin_line = origin_line;
+        frame.origin_func = inspector_dup_cstr(func_buf, func_len);
+        frame.origin_func_len = (frame.origin_func != NULL) ? func_len : 0;
+    }
 
     if (!inspector_pgsql_frame_push(&frame)) {
         inspector_pgsql_frame_free_fields(&frame);
-        inspector_bridge_record_dropped_query();
+        if (record) {
+            inspector_bridge_record_dropped_query();
+        }
     }
 }
 
@@ -4529,7 +4662,7 @@ static void inspector_on_pg_send_execute_begin(zend_execute_data *ex)
 
 static void inspector_on_pg_async_send_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
     inspector_pgsql_frame_t frame = {0};
@@ -4581,7 +4714,7 @@ static void inspector_on_pg_async_send_end(zend_execute_data *ex, zval *retval)
         }
 
         if (is_error) {
-            if (frame.sql != NULL && frame.sql_len > 0) {
+            if (frame.record_query && g_req_active && frame.sql != NULL && frame.sql_len > 0) {
                 const uint64_t end_ns = inspector_bridge_current_request_offset_ns();
                 (void)inspector_bridge_record_query(
                     frame.start_ns,
@@ -4603,12 +4736,13 @@ static void inspector_on_pg_async_send_end(zend_execute_data *ex, zval *retval)
             /* ext/pgsql accepts a new dispatch only after the previous command
              * is no longer pending. Never pair the new result with stale SQL. */
             if (conn != NULL) {
-                inspector_pgsql_conn_drain_async(conn, true, false);
+                inspector_pgsql_conn_drain_async(conn, frame.record_query && g_req_active, false);
                 inspector_pgsql_async_entry_t *entry =
                     (inspector_pgsql_async_entry_t *)calloc(1, sizeof(*entry));
                 if (entry != NULL) {
                     entry->start_ns = frame.start_ns;
                     entry->op = frame.op;
+                    entry->record_query = frame.record_query && g_req_active;
                     entry->sql = frame.sql;
                     entry->sql_len = frame.sql_len;
                     entry->stmt_name = frame.stmt_name;
@@ -4629,27 +4763,31 @@ static void inspector_on_pg_async_send_end(zend_execute_data *ex, zval *retval)
                     conn->last_reaped_qidx = -1;
                 } else {
                     inspector_pgsql_frame_free_fields(&frame);
-                    inspector_bridge_record_dropped_query();
+                    if (frame.record_query && g_req_active) {
+                        inspector_bridge_record_dropped_query();
+                    }
                 }
             } else {
                 inspector_pgsql_frame_free_fields(&frame);
-                inspector_bridge_record_dropped_query();
+                if (frame.record_query && g_req_active) {
+                    inspector_bridge_record_dropped_query();
+                }
             }
         } else {
             inspector_pgsql_frame_free_fields(&frame);
         }
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
 }
 
 static void inspector_on_pg_get_result_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
     zend_object *conn_obj = inspector_extract_obj_arg_at(ex, 1, "PgSql\\Connection");
@@ -4661,12 +4799,13 @@ static void inspector_on_pg_get_result_begin(zend_execute_data *ex)
     frame.ex = ex;
     frame.conn_obj = conn_obj;
     frame.kind = INSPECTOR_PG_FRAME_GET_RESULT;
+    frame.record_query = g_req_active;
     (void)inspector_pgsql_frame_push(&frame);
 }
 
 static void inspector_on_pg_get_result_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
     inspector_pgsql_frame_t frame = {0};
@@ -4696,7 +4835,8 @@ static void inspector_on_pg_get_result_end(zend_execute_data *ex, zval *retval)
                                                      entry->stmt_name_len,
                                                      entry->sql,
                                                      entry->sql_len);
-                        } else if (entry->sql != NULL && entry->sql_len > 0) {
+                        } else if (g_req_active && entry->record_query &&
+                                   entry->sql != NULL && entry->sql_len > 0) {
                             const uint64_t end_ns = inspector_bridge_current_request_offset_ns();
                             (void)inspector_bridge_record_query(
                                 entry->start_ns,
@@ -4713,7 +4853,8 @@ static void inspector_on_pg_get_result_end(zend_execute_data *ex, zval *retval)
                                     INSPECTOR_QUERY_FLAG_ERROR);
                         }
                         conn->last_reaped_qidx = -1;
-                    } else if (entry->sql != NULL && entry->sql_len > 0) {
+                    } else if (g_req_active && entry->record_query &&
+                               entry->sql != NULL && entry->sql_len > 0) {
                         const uint64_t end_ns = inspector_bridge_current_request_offset_ns();
                         uint8_t flags = INSPECTOR_QUERY_FLAG_PGSQL | INSPECTOR_QUERY_FLAG_ASYNC;
                         if (res_err) {
@@ -4745,17 +4886,17 @@ static void inspector_on_pg_get_result_end(zend_execute_data *ex, zval *retval)
                     inspector_pgsql_async_entry_free(entry);
                 } else if (!res_err && conn->batch_cursor != NULL) {
                     conn->batch_cursor = inspector_pg_apply_ddl(conn, conn->batch_cursor, true);
-                } else if (res_err && conn->last_reaped_qidx >= 0) {
+                } else if (res_err && g_req_active && conn->last_reaped_qidx >= 0) {
                     /* Late error on 2nd+ result of a multi-statement pg_send_query(). */
                     inspector_bridge_mark_query_error((uint32_t)conn->last_reaped_qidx);
                 }
             } else {
                 /* pg_get_result() returned false or threw: no more results pending on conn. */
-                inspector_pgsql_conn_drain_async(conn, true, EG(exception) != NULL);
+                inspector_pgsql_conn_drain_async(conn, g_req_active, EG(exception) != NULL);
             }
         }
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
 }
@@ -4772,7 +4913,7 @@ static void inspector_on_mysqli_stmt_close_begin(zend_execute_data *ex)
 
 static void inspector_on_mysqli_oop_stmt_close_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
     if (EG(exception) == NULL && Z_TYPE(ex->This) == IS_OBJECT && retval != NULL) {
@@ -4782,14 +4923,14 @@ static void inspector_on_mysqli_oop_stmt_close_end(zend_execute_data *ex, zval *
             inspector_mysqli_stmt_del_sql(Z_OBJ(ex->This));
         }
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
 }
 
 static void inspector_on_mysqli_proc_stmt_close_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
     if (EG(exception) == NULL && retval != NULL) {
@@ -4802,7 +4943,7 @@ static void inspector_on_mysqli_proc_stmt_close_end(zend_execute_data *ex, zval 
             }
         }
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
 }
@@ -5124,6 +5265,9 @@ static inspector_curl_hdr_state_t *inspector_curl_hdr_state_get(zend_object *ch_
     }
     inspector_curl_hdr_state_t *st =
         (inspector_curl_hdr_state_t *)ecalloc(1, sizeof(inspector_curl_hdr_state_t));
+    /* A URL update or multi attachment does not reveal pre-existing headers.
+     * Only a known fresh handle or a successful HTTPHEADER snapshot can do that. */
+    st->headers_unknown = !g_tracked_from_rinit;
     zval ptr_zv;
     ZVAL_PTR(&ptr_zv, st);
     zend_weakrefs_hash_add(&g_curl_hdr_state, ch_obj, &ptr_zv);
@@ -5334,9 +5478,18 @@ static uint64_t inspector_curl_prepare_for_transfer(zval *ch_zv)
         return 0;
     }
     zend_object *ch_obj = Z_OBJ_P(ch_zv);
-    inspector_curl_hdr_state_t *st = inspector_curl_hdr_state_get(ch_obj, true);
+    inspector_curl_hdr_state_t *st = inspector_curl_hdr_state_get(ch_obj, false);
     if (st == NULL) {
-        return 0;
+        /* If session tracking did not start at RINIT (e.g. worker_mode=0 skipped by on_demand
+         * before an explicit inspector_begin()), handles created earlier may have unobserved
+         * CURLOPT_HTTPHEADER values — never overwrite them with an empty snapshot. */
+        if (!g_tracked_from_rinit) {
+            return 0;
+        }
+        st = inspector_curl_hdr_state_get(ch_obj, true);
+        if (st == NULL) {
+            return 0;
+        }
     }
 
     const bool can_propagate =
@@ -5435,7 +5588,20 @@ static uint64_t inspector_curl_prepare_for_transfer(zval *ch_zv)
 
 static void inspector_on_curl_exec_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(g_in_internal_probe)) {
+        return;
+    }
+    if (UNEXPECTED(!g_req_active)) {
+        if (g_session_tracking && g_curl_hdr_state_init) {
+            zval *ch_arg = NULL;
+            if (inspector_extract_curl_handle(ex, &ch_arg, NULL)) {
+                inspector_curl_hdr_state_t *st =
+                    inspector_curl_hdr_state_get(Z_OBJ_P(ch_arg), false);
+                if (st != NULL && st->injected) {
+                    inspector_curl_restore_headers_now(ch_arg, st);
+                }
+            }
+        }
         return;
     }
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
@@ -5519,19 +5685,77 @@ static void inspector_on_curl_exec_end(zend_execute_data *ex, zval *retval)
     }
 }
 
-static void inspector_on_curl_multi_add_begin(zend_execute_data *ex)
+static void inspector_curl_restore_attached_multi(uint64_t mh_id)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (!g_curl_hdr_state_init || mh_id == 0 || zend_hash_num_elements(&g_curl_hdr_state) == 0) {
         return;
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    zend_ulong stack_keys[32];
+    zend_ulong *keys = stack_keys;
+    size_t cap = 32;
+    size_t count = 0;
+
+    zend_ulong obj_key;
+    zval *val;
+    ZEND_HASH_FOREACH_NUM_KEY_VAL(&g_curl_hdr_state, obj_key, val) {
+        if (Z_TYPE_P(val) != IS_PTR || Z_PTR_P(val) == NULL) {
+            continue;
+        }
+        inspector_curl_hdr_state_t *st = (inspector_curl_hdr_state_t *)Z_PTR_P(val);
+        if (st->attached_mh_id != mh_id || st->multi_started) {
+            continue;
+        }
+        st->multi_started = true;
+        if (!st->injected) {
+            continue;
+        }
+        if (count == cap) {
+            const size_t new_cap = cap * 2;
+            zend_ulong *next = (zend_ulong *)emalloc(new_cap * sizeof(zend_ulong));
+            memcpy(next, keys, count * sizeof(zend_ulong));
+            if (keys != stack_keys) {
+                efree(keys);
+            }
+            keys = next;
+            cap = new_cap;
+        }
+        keys[count++] = obj_key;
+    } ZEND_HASH_FOREACH_END();
+
+    for (size_t i = 0; i < count; ++i) {
+        zval *entry = zend_hash_index_find(&g_curl_hdr_state, keys[i]);
+        if (entry == NULL || Z_TYPE_P(entry) != IS_PTR || Z_PTR_P(entry) == NULL) {
+            continue;
+        }
+        inspector_curl_hdr_state_t *st = (inspector_curl_hdr_state_t *)Z_PTR_P(entry);
+        if (!st->injected) {
+            continue;
+        }
+        zend_object *ch_obj = zend_weakref_key_to_object(keys[i]);
+        GC_ADDREF(ch_obj);
+        zval ch_zv;
+        ZVAL_OBJ(&ch_zv, ch_obj);
+        inspector_curl_restore_headers_now(&ch_zv, st);
+        OBJ_RELEASE(ch_obj);
+    }
+    if (keys != stack_keys) {
+        efree(keys);
+    }
+}
+
+static void inspector_on_curl_multi_add_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
+        return;
+    }
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
 }
 
 static void inspector_on_curl_multi_add_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
 
@@ -5542,50 +5766,66 @@ static void inspector_on_curl_multi_add_end(zend_execute_data *ex, zval *retval)
         ok = (Z_TYPE_P(rv) == IS_LONG && Z_LVAL_P(rv) == 0);
     }
 
-    if (ok && g_multi_pending_init) {
+    if (ok) {
         uint64_t mh_id = 0;
         zval *ch_arg = NULL;
         if (inspector_extract_curl_multi_handle(ex, true, &mh_id) &&
             inspector_extract_curl_handle_at(ex, 2, &ch_arg, NULL)) {
             zend_object *ch_obj = Z_OBJ_P(ch_arg);
-            const zend_ulong wkey = zend_object_to_weakref_key(ch_obj);
-            if (zend_hash_index_exists(&g_multi_pending, wkey)) {
-                /* Weakref dtor cancels the stale pending entry in C++. */
-                zend_weakrefs_hash_del(&g_multi_pending, ch_obj);
+            if (g_curl_hdr_state_init) {
+                inspector_curl_hdr_state_t *st = inspector_curl_hdr_state_get(ch_obj, true);
+                if (st != NULL) {
+                    st->attached_mh_id = mh_id;
+                    st->multi_started = false;
+                }
             }
+            if (g_req_active && g_multi_pending_init) {
+                const zend_ulong wkey = zend_object_to_weakref_key(ch_obj);
+                if (zend_hash_index_exists(&g_multi_pending, wkey)) {
+                    /* Weakref dtor cancels the stale pending entry in C++. */
+                    zend_weakrefs_hash_del(&g_multi_pending, ch_obj);
+                }
 
-            const char *origin_file = NULL;
-            size_t origin_file_len = 0;
-            uint32_t origin_line = 0;
-            char func_buf[256];
-            size_t func_len = 0;
-            inspector_resolve_origin(
-                ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+                const char *origin_file = NULL;
+                size_t origin_file_len = 0;
+                uint32_t origin_line = 0;
+                char func_buf[256];
+                size_t func_len = 0;
+                inspector_resolve_origin(
+                    ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
 
-            /* Core Runtime is the single source of truth for the pending cap so
-             * dropped_http, incomplete, and TraceFlags::HttpTruncated stay consistent. */
-            const uint64_t id = inspector_bridge_curl_multi_add(mh_id,
-                                                                origin_file,
-                                                                origin_file_len,
-                                                                origin_line,
-                                                                func_buf,
-                                                                func_len);
-            if (id != 0) {
-                zval id_zv;
-                ZVAL_LONG(&id_zv, (zend_long)id);
-                zend_weakrefs_hash_add(&g_multi_pending, ch_obj, &id_zv);
+                /* Core Runtime is the single source of truth for the pending cap so
+                 * dropped_http, incomplete, and TraceFlags::HttpTruncated stay consistent. */
+                const uint64_t id = inspector_bridge_curl_multi_add(mh_id,
+                                                                    origin_file,
+                                                                    origin_file_len,
+                                                                    origin_line,
+                                                                    func_buf,
+                                                                    func_len);
+                if (id != 0) {
+                    zval id_zv;
+                    ZVAL_LONG(&id_zv, (zend_long)id);
+                    zend_weakrefs_hash_add(&g_multi_pending, ch_obj, &id_zv);
+                }
             }
         }
     }
 
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
 }
 
 static void inspector_on_curl_multi_exec_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
+        return;
+    }
+    if (UNEXPECTED(!g_req_active)) {
+        uint64_t mh_id = 0;
+        if (g_curl_hdr_state_init && inspector_extract_curl_multi_handle(ex, false, &mh_id)) {
+            inspector_curl_restore_attached_multi(mh_id);
+        }
         return;
     }
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
@@ -5646,6 +5886,10 @@ static void inspector_on_curl_multi_exec_begin(zend_execute_data *ex)
                 zval ch_zv;
                 ZVAL_OBJ(&ch_zv, ch_obj);
                 const uint64_t child_id = inspector_curl_prepare_for_transfer(&ch_zv);
+                inspector_curl_hdr_state_t *st = inspector_curl_hdr_state_get(ch_obj, false);
+                if (st != NULL && st->attached_mh_id == mh_id) {
+                    st->multi_started = true;
+                }
                 inspector_bridge_curl_multi_set_child_span_id(pairs[i].multi_req_id, child_id);
                 OBJ_RELEASE(ch_obj);
             }
@@ -5653,6 +5897,9 @@ static void inspector_on_curl_multi_exec_begin(zend_execute_data *ex)
                 efree(pairs);
             }
         }
+        /* Restore any handle attached before this job began (not in g_multi_pending)
+         * so it can never send a stale traceparent from a prior failed transfer. */
+        inspector_curl_restore_attached_multi(mh_id);
         inspector_bridge_curl_multi_exec_begin(mh_id);
     }
 }
@@ -5772,17 +6019,17 @@ static void inspector_on_curl_multi_info_read_end(zend_execute_data *ex, zval *r
 
 static void inspector_on_curl_multi_remove_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
 }
 
 static void inspector_on_curl_multi_remove_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
 
@@ -5793,45 +6040,54 @@ static void inspector_on_curl_multi_remove_end(zend_execute_data *ex, zval *retv
         ok = (Z_TYPE_P(rv) == IS_LONG && Z_LVAL_P(rv) == 0);
     }
 
-    if (ok && g_multi_pending_init) {
+    if (ok) {
         uint64_t mh_id = 0;
         zval *ch_arg = NULL;
         if (inspector_extract_curl_multi_handle(ex, false, &mh_id) &&
             inspector_extract_curl_handle_at(ex, 2, &ch_arg, NULL)) {
             zend_object *ch_obj = Z_OBJ_P(ch_arg);
-            const zend_ulong wkey = zend_object_to_weakref_key(ch_obj);
-            zval *entry = zend_hash_index_find(&g_multi_pending, wkey);
-            if (entry != NULL && Z_TYPE_P(entry) == IS_LONG && Z_LVAL_P(entry) > 0) {
-                const uint64_t id = (uint64_t)Z_LVAL_P(entry);
-                if (inspector_bridge_curl_multi_pending_mh(id) == mh_id) {
-                    ZVAL_LONG(entry, 0);
-                    zend_weakrefs_hash_del(&g_multi_pending, ch_obj);
-                    if (inspector_bridge_curl_multi_pending_started(id)) {
-                        inspector_http_exec_result_t res;
-                        zval info_zv;
-                        zval errno_zv;
-                        inspector_probe_curl_handle(
-                            ch_arg, 0, false, true, true, &res, &info_zv, &errno_zv);
-                        if (res.curl_errno == 0 && !res.is_error && EG(exception) == NULL &&
-                            g_curl_hdr_state_init) {
-                            inspector_curl_hdr_state_t *st =
-                                inspector_curl_hdr_state_get(ch_obj, false);
-                            if (st != NULL && st->injected) {
-                                inspector_curl_restore_headers_now(ch_arg, st);
+            if (g_curl_hdr_state_init) {
+                inspector_curl_hdr_state_t *st = inspector_curl_hdr_state_get(ch_obj, false);
+                if (st != NULL && st->attached_mh_id == mh_id) {
+                    st->attached_mh_id = 0;
+                    st->multi_started = false;
+                }
+            }
+            if (g_req_active && g_multi_pending_init) {
+                const zend_ulong wkey = zend_object_to_weakref_key(ch_obj);
+                zval *entry = zend_hash_index_find(&g_multi_pending, wkey);
+                if (entry != NULL && Z_TYPE_P(entry) == IS_LONG && Z_LVAL_P(entry) > 0) {
+                    const uint64_t id = (uint64_t)Z_LVAL_P(entry);
+                    if (inspector_bridge_curl_multi_pending_mh(id) == mh_id) {
+                        ZVAL_LONG(entry, 0);
+                        zend_weakrefs_hash_del(&g_multi_pending, ch_obj);
+                        if (inspector_bridge_curl_multi_pending_started(id)) {
+                            inspector_http_exec_result_t res;
+                            zval info_zv;
+                            zval errno_zv;
+                            inspector_probe_curl_handle(
+                                ch_arg, 0, false, true, true, &res, &info_zv, &errno_zv);
+                            if (res.curl_errno == 0 && !res.is_error && EG(exception) == NULL &&
+                                g_curl_hdr_state_init) {
+                                inspector_curl_hdr_state_t *st =
+                                    inspector_curl_hdr_state_get(ch_obj, false);
+                                if (st != NULL && st->injected) {
+                                    inspector_curl_restore_headers_now(ch_arg, st);
+                                }
                             }
+                            inspector_bridge_curl_multi_finish(id, &res);
+                            zval_ptr_dtor(&info_zv);
+                            zval_ptr_dtor(&errno_zv);
+                        } else {
+                            inspector_bridge_curl_multi_cancel(id);
                         }
-                        inspector_bridge_curl_multi_finish(id, &res);
-                        zval_ptr_dtor(&info_zv);
-                        zval_ptr_dtor(&errno_zv);
-                    } else {
-                        inspector_bridge_curl_multi_cancel(id);
                     }
                 }
             }
         }
     }
 
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
 }
@@ -5843,16 +6099,30 @@ typedef struct inspector_pending_pair_t {
 
 static void inspector_on_curl_multi_close_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
 
     uint64_t mh_id = 0;
-    if (!g_multi_pending_init || zend_hash_num_elements(&g_multi_pending) == 0 ||
-        !inspector_extract_curl_multi_handle(ex, false, &mh_id)) {
+    if (!inspector_extract_curl_multi_handle(ex, false, &mh_id)) {
+        return;
+    }
+    if (g_curl_hdr_state_init && zend_hash_num_elements(&g_curl_hdr_state) > 0) {
+        zval *val;
+        ZEND_HASH_FOREACH_VAL(&g_curl_hdr_state, val) {
+            if (Z_TYPE_P(val) == IS_PTR && Z_PTR_P(val) != NULL) {
+                inspector_curl_hdr_state_t *st = (inspector_curl_hdr_state_t *)Z_PTR_P(val);
+                if (st->attached_mh_id == mh_id) {
+                    st->attached_mh_id = 0;
+                    st->multi_started = false;
+                }
+            }
+        } ZEND_HASH_FOREACH_END();
+    }
+    if (!g_req_active || !g_multi_pending_init || zend_hash_num_elements(&g_multi_pending) == 0) {
         return;
     }
 
@@ -6041,17 +6311,17 @@ static void inspector_register_vendor_curl_cb_from_zval(zval *cb_val)
 
 static void inspector_on_curl_setopt_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
 }
 
 static void inspector_on_curl_setopt_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
     if (ZEND_CALL_NUM_ARGS(ex) >= 3) {
@@ -6177,10 +6447,10 @@ static bool inspector_hdr_val_matches_snap(zval *val,
 
 static void inspector_on_curl_setopt_array_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
     if (!g_curl_hdr_state_init || ZEND_CALL_NUM_ARGS(ex) < 2) {
@@ -6287,7 +6557,7 @@ static void inspector_curl_setopt_array_wrapper(INTERNAL_FUNCTION_PARAMETERS)
     if (UNEXPECTED(g_orig_curl_setopt_array == NULL)) {
         RETURN_FALSE;
     }
-    if (!g_req_active || g_in_internal_probe || !g_curl_hdr_state_init || ZEND_NUM_ARGS() != 2) {
+    if (!g_session_tracking || g_in_internal_probe || !g_curl_hdr_state_init || ZEND_NUM_ARGS() != 2) {
         g_orig_curl_setopt_array(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
@@ -6416,7 +6686,7 @@ static void inspector_uninstall_curl_setopt_array_wrapper(void)
 
 static void inspector_on_curl_setopt_array_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
 
@@ -6558,16 +6828,22 @@ static void inspector_on_curl_init_begin(zend_execute_data *ex)
 
 static void inspector_on_curl_init_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
-    if (EG(exception) == NULL && retval != NULL && ZEND_CALL_NUM_ARGS(ex) >= 1 && g_curl_hdr_state_init) {
+    if (EG(exception) == NULL && retval != NULL && g_curl_hdr_state_init) {
         zval *rv = retval;
         ZVAL_DEREF(rv);
         if (Z_TYPE_P(rv) == IS_OBJECT && Z_OBJCE_P(rv) != NULL &&
             Z_OBJCE_P(rv)->name != NULL &&
             zend_string_equals_literal_ci(Z_OBJCE_P(rv)->name, "CurlHandle")) {
-            zval *url_zv = ZEND_CALL_ARG(ex, 1);
+            if (!g_tracked_from_rinit) {
+                inspector_curl_hdr_state_t *fresh = inspector_curl_hdr_state_get(Z_OBJ_P(rv), true);
+                if (fresh != NULL) {
+                    fresh->headers_unknown = false;
+                }
+            }
+            zval *url_zv = ZEND_CALL_NUM_ARGS(ex) >= 1 ? ZEND_CALL_ARG(ex, 1) : NULL;
             if (url_zv != NULL) {
                 ZVAL_DEREF(url_zv);
                 inspector_curl_hdr_state_t *st = inspector_curl_hdr_state_get(Z_OBJ_P(rv), true);
@@ -6586,50 +6862,56 @@ static void inspector_on_curl_init_end(zend_execute_data *ex, zval *retval)
             }
         }
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
 }
 
 static void inspector_on_curl_reset_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
 }
 
 static void inspector_on_curl_reset_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
     if (EG(exception) == NULL && g_curl_hdr_state_init) {
         zval *ch_arg = NULL;
         if (inspector_extract_curl_handle(ex, &ch_arg, NULL)) {
             zend_weakrefs_hash_del(&g_curl_hdr_state, Z_OBJ_P(ch_arg));
+            if (!g_tracked_from_rinit) {
+                inspector_curl_hdr_state_t *fresh = inspector_curl_hdr_state_get(Z_OBJ_P(ch_arg), true);
+                if (fresh != NULL) {
+                    fresh->headers_unknown = false;
+                }
+            }
         }
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
 }
 
 static void inspector_on_curl_copy_handle_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
 }
 
 static void inspector_on_curl_copy_handle_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) {
         return;
     }
     if (EG(exception) == NULL && retval != NULL && g_curl_hdr_state_init) {
@@ -7123,7 +7405,7 @@ static void inspector_phpredis_prepare_error_probe(zend_object *obj)
 
 static void inspector_on_phpredis_get_last_error_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
     if (retval != NULL && Z_TYPE(ex->This) == IS_OBJECT) {
         zval *rv = retval;
         ZVAL_DEREF(rv);
@@ -7132,13 +7414,17 @@ static void inspector_on_phpredis_get_last_error_end(zend_execute_data *ex, zval
             if (conn != NULL && conn->shadow_last_err != NULL) {
                 ZVAL_STR_COPY(rv, conn->shadow_last_err);
             }
+        } else if (Z_TYPE_P(rv) == IS_STRING) {
+            /* Fresh native error supersedes any older shadowed error. */
+            inspector_redis_conn_t *conn = inspector_redis_get_conn(Z_OBJ(ex->This), false);
+            inspector_redis_conn_clear_shadow_err(conn);
         }
     }
 }
 
 static void inspector_on_phpredis_clear_last_error_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe) || EG(exception) != NULL ||
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe) || EG(exception) != NULL ||
         (retval != NULL && Z_TYPE_P(retval) == IS_FALSE)) return;
     if (Z_TYPE(ex->This) == IS_OBJECT) {
         inspector_redis_conn_t *conn = inspector_redis_get_conn(Z_OBJ(ex->This), false);
@@ -7148,15 +7434,15 @@ static void inspector_on_phpredis_clear_last_error_end(zend_execute_data *ex, zv
 
 static void inspector_on_phpredis_connect_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
 }
 
 static void inspector_on_phpredis_connect_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
     if (EG(exception) == NULL && Z_TYPE(ex->This) == IS_OBJECT && ZEND_CALL_NUM_ARGS(ex) >= 1) {
         bool ok = true;
         if (retval != NULL) {
@@ -7207,15 +7493,15 @@ static void inspector_on_phpredis_connect_end(zend_execute_data *ex, zval *retva
 
 static void inspector_on_phpredis_close_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
 }
 
 static void inspector_on_phpredis_close_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
     if (Z_TYPE(ex->This) == IS_OBJECT) {
         inspector_redis_conn_t *conn = inspector_redis_get_conn(Z_OBJ(ex->This), false);
         if (conn != NULL) {
@@ -7236,15 +7522,15 @@ static void inspector_on_phpredis_close_end(zend_execute_data *ex, zval *retval)
 
 static void inspector_on_phpredis_select_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
 }
 
 static void inspector_on_phpredis_select_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
     bool ok = (EG(exception) == NULL);
     if (ok && retval != NULL) {
         zval *rv = retval;
@@ -7282,15 +7568,15 @@ static void inspector_on_phpredis_select_end(zend_execute_data *ex, zval *retval
 
 static void inspector_on_phpredis_multi_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
 }
 
 static void inspector_on_phpredis_multi_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
     bool ok = (EG(exception) == NULL);
     if (ok && retval != NULL) {
         zval *rv = retval;
@@ -7318,22 +7604,22 @@ static void inspector_on_phpredis_multi_end(zend_execute_data *ex, zval *retval)
             conn->selects.count = 0;
         }
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
 }
 
 static void inspector_on_phpredis_discard_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
 }
 
 static void inspector_on_phpredis_discard_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
     if (Z_TYPE(ex->This) == IS_OBJECT) {
         inspector_redis_conn_t *conn = inspector_redis_get_conn(Z_OBJ(ex->This), false);
         if (conn != NULL) {
@@ -7344,19 +7630,19 @@ static void inspector_on_phpredis_discard_end(zend_execute_data *ex, zval *retva
             conn->selects.count = 0;
         }
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
 }
 
 static void inspector_on_phpredis_cmd_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
+    const bool record = g_req_active && INSPECTOR_G(enabled) && inspector_bridge_is_request_active();
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
-    if (!INSPECTOR_G(enabled) || !inspector_bridge_is_request_active() ||
-        Z_TYPE(ex->This) != IS_OBJECT) {
+    if (!INSPECTOR_G(enabled) || Z_TYPE(ex->This) != IS_OBJECT) {
         return;
     }
 
@@ -7370,6 +7656,42 @@ static void inspector_on_phpredis_cmd_begin(zend_execute_data *ex)
 
     const uint32_t nargs = ZEND_CALL_NUM_ARGS(ex);
     if (conn != NULL && conn->in_pipeline && !is_exec) {
+        return;
+    }
+
+    if (!record) {
+        bool is_raw_select = false;
+        uint16_t raw_select_db = 0;
+        if (!is_exec && zend_string_equals_literal_ci(fname, "rawCommand")) {
+            const uint32_t cmd_arg = is_cluster ? 2 : 1;
+            const uint32_t first_arg = cmd_arg + 1;
+            if (nargs >= first_arg) {
+                zval *c_zv = ZEND_CALL_ARG(ex, cmd_arg);
+                ZVAL_DEREF(c_zv);
+                if (Z_TYPE_P(c_zv) == IS_STRING && Z_STRLEN_P(c_zv) == 6 &&
+                    strncasecmp(Z_STRVAL_P(c_zv), "SELECT", 6) == 0) {
+                    zend_long db = 0;
+                    if (inspector_zval_to_long_strict(ZEND_CALL_ARG(ex, first_arg), &db) &&
+                        db >= 0 && db <= UINT16_MAX) {
+                        is_raw_select = true;
+                        raw_select_db = (uint16_t)db;
+                    }
+                }
+            }
+        }
+        if ((is_exec && conn != NULL && conn->in_pipeline) || is_raw_select) {
+            inspector_redis_frame_t frame;
+            memset(&frame, 0, sizeof(frame));
+            frame.ex = ex;
+            frame.fiber = EG(active_fiber);
+            frame.client = INSPECTOR_REDIS_CLIENT_PHPREDIS;
+            frame.record_span = false;
+            frame.is_exec = is_exec;
+            frame.is_select = is_raw_select;
+            frame.select_db = raw_select_db;
+            frame.conn_obj = conn_obj;
+            (void)inspector_redis_frame_push(&frame);
+        }
         return;
     }
 
@@ -7506,6 +7828,7 @@ static void inspector_on_phpredis_cmd_begin(zend_execute_data *ex)
     frame.ex = ex;
     frame.fiber = EG(active_fiber);
     frame.client = INSPECTOR_REDIS_CLIENT_PHPREDIS;
+    frame.record_span = true;
     frame.lookup_mode = lookup_mode;
     frame.is_exec = is_exec;
     frame.is_select = is_raw_select;
@@ -7572,50 +7895,52 @@ static void inspector_phpredis_queued_end(zend_execute_data *ex, zval *retval)
 
 static void inspector_on_phpredis_cmd_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
     inspector_redis_frame_t frame = {0};
     if (inspector_redis_frame_pop(ex, &frame)) {
         uint8_t result_flags = INSPECTOR_REDIS_FLAG_NONE;
         inspector_redis_conn_t *conn =
             frame.conn_obj != NULL ? inspector_redis_get_conn(frame.conn_obj, false) : NULL;
         bool is_err = (EG(exception) != NULL);
-        if (!is_err) {
-            zend_string *post_err = inspector_phpredis_read_last_error(frame.conn_obj);
-            if (post_err != NULL) {
-                is_err = true;
-                if (conn == NULL && frame.conn_obj != NULL) {
-                    conn = inspector_redis_get_conn(frame.conn_obj, true);
-                }
-                if (conn != NULL) {
-                    if (conn->shadow_last_err != NULL) {
-                        zend_string_release(conn->shadow_last_err);
-                    }
-                    conn->shadow_last_err = post_err;
-                } else {
-                    zend_string_release(post_err);
-                }
-            }
-        }
-        if (is_err) {
-            result_flags |= INSPECTOR_REDIS_FLAG_ERROR;
-        } else {
-            result_flags |= inspector_redis_eval_hit_miss(frame.lookup_mode, retval);
-            if (frame.is_select && frame.conn_obj != NULL) {
-                bool sel_ok = true;
-                if (retval != NULL) {
-                    zval *rv = retval;
-                    ZVAL_DEREF(rv);
-                    if (Z_TYPE_P(rv) == IS_FALSE || Z_TYPE_P(rv) == IS_NULL) {
-                        sel_ok = false;
-                    }
-                }
-                if (sel_ok) {
-                    if (conn == NULL) {
+        if (frame.record_span) {
+            if (!is_err) {
+                zend_string *post_err = inspector_phpredis_read_last_error(frame.conn_obj);
+                if (post_err != NULL) {
+                    is_err = true;
+                    if (conn == NULL && frame.conn_obj != NULL) {
                         conn = inspector_redis_get_conn(frame.conn_obj, true);
                     }
                     if (conn != NULL) {
-                        conn->db_index = frame.select_db;
+                        if (conn->shadow_last_err != NULL) {
+                            zend_string_release(conn->shadow_last_err);
+                        }
+                        conn->shadow_last_err = post_err;
+                    } else {
+                        zend_string_release(post_err);
                     }
+                }
+            }
+            if (is_err) {
+                result_flags |= INSPECTOR_REDIS_FLAG_ERROR;
+            } else {
+                result_flags |= inspector_redis_eval_hit_miss(frame.lookup_mode, retval);
+            }
+        }
+        if (!is_err && frame.is_select && frame.conn_obj != NULL) {
+            bool sel_ok = true;
+            if (retval != NULL) {
+                zval *rv = retval;
+                ZVAL_DEREF(rv);
+                if (Z_TYPE_P(rv) == IS_FALSE || Z_TYPE_P(rv) == IS_NULL) {
+                    sel_ok = false;
+                }
+            }
+            if (sel_ok) {
+                if (conn == NULL) {
+                    conn = inspector_redis_get_conn(frame.conn_obj, true);
+                }
+                if (conn != NULL) {
+                    conn->db_index = frame.select_db;
                 }
             }
         }
@@ -7641,11 +7966,13 @@ static void inspector_on_phpredis_cmd_end(zend_execute_data *ex, zval *retval)
             conn->pipeline_key_count = 0;
             conn->selects.count = 0;
         }
-        (void)inspector_bridge_redis_end((uintptr_t)ex, result_flags, false, 0);
+        if (frame.record_span && g_req_active) {
+            (void)inspector_bridge_redis_end((uintptr_t)ex, result_flags, false, 0);
+        }
     } else {
         inspector_phpredis_queued_end(ex, retval);
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
 }
@@ -7802,12 +8129,13 @@ static void inspector_predis_extract_key_from_args_ht(HashTable *ht,
 
 static void inspector_on_predis_execute_command_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
+    const bool record = g_req_active && INSPECTOR_G(enabled) && inspector_bridge_is_request_active();
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
-    if (!INSPECTOR_G(enabled) || !inspector_bridge_is_request_active() ||
-        inspector_has_active_predis_batch_on_fiber() || ZEND_CALL_NUM_ARGS(ex) < 1) {
+    if (!INSPECTOR_G(enabled) || inspector_has_active_predis_batch_on_fiber() ||
+        ZEND_CALL_NUM_ARGS(ex) < 1) {
         return;
     }
 
@@ -7844,6 +8172,11 @@ static void inspector_on_predis_execute_command_begin(zend_execute_data *ex)
         }
     }
 
+    bool is_select = (cmd_len == 6 && strncasecmp(cmd_str, "SELECT", 6) == 0);
+    if (!record && !is_select) {
+        return;
+    }
+
     /* Extract arguments purely from declared property slots (never call getArguments()!). */
     zval *p_args = inspector_read_declared_prop(cmd_obj, "arguments", 9);
     if (p_args == NULL) {
@@ -7854,7 +8187,6 @@ static void inspector_on_predis_execute_command_begin(zend_execute_data *ex)
     const char *key_str = "";
     size_t key_len = 0;
     uint16_t key_count = 0;
-    bool is_select = (cmd_len == 6 && strncasecmp(cmd_str, "SELECT", 6) == 0);
     uint16_t select_db = 0;
     bool has_select_db = false;
 
@@ -7874,6 +8206,10 @@ static void inspector_on_predis_execute_command_begin(zend_execute_data *ex)
         }
     }
 
+    if (!record && !has_select_db) {
+        return;
+    }
+
     if (cmd_len > 0) {
         char host_buf[128];
         size_t host_len = 0;
@@ -7884,43 +8220,45 @@ static void inspector_on_predis_execute_command_begin(zend_execute_data *ex)
                 Z_OBJ(ex->This), host_buf, sizeof(host_buf), &host_len, &db_index);
         }
 
-        const char *origin_file = "";
-        size_t origin_file_len = 0;
-        uint32_t origin_line = 0;
-        char func_buf[256];
-        size_t func_len = 0;
-        inspector_resolve_origin(
-            ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
-
         inspector_redis_frame_t frame;
         memset(&frame, 0, sizeof(frame));
         frame.ex = ex;
         frame.fiber = EG(active_fiber);
         frame.client = INSPECTOR_REDIS_CLIENT_PREDIS;
-        frame.lookup_mode = inspector_redis_lookup_mode_for_cmd(cmd_str, cmd_len);
+        frame.record_span = record;
+        frame.lookup_mode = record ? inspector_redis_lookup_mode_for_cmd(cmd_str, cmd_len) : 0;
         frame.is_select = is_select && has_select_db;
         frame.select_db = select_db;
         frame.conn_obj = conn_obj;
 
         if (inspector_redis_frame_push(&frame)) {
-            inspector_bridge_redis_begin((uintptr_t)ex,
-                                         INSPECTOR_REDIS_CLIENT_PREDIS,
-                                         cmd_str,
-                                         cmd_len,
-                                         key_str,
-                                         key_len,
-                                         key_count,
-                                         0,
-                                         db_index,
-                                         host_buf,
-                                         host_len,
-                                         origin_file,
-                                         origin_file_len,
-                                         origin_line,
-                                         func_buf,
-                                         func_len,
-                                         INSPECTOR_REDIS_FLAG_NONE);
-        } else {
+            if (record) {
+                const char *origin_file = "";
+                size_t origin_file_len = 0;
+                uint32_t origin_line = 0;
+                char func_buf[256];
+                size_t func_len = 0;
+                inspector_resolve_origin(
+                    ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+                inspector_bridge_redis_begin((uintptr_t)ex,
+                                             INSPECTOR_REDIS_CLIENT_PREDIS,
+                                             cmd_str,
+                                             cmd_len,
+                                             key_str,
+                                             key_len,
+                                             key_count,
+                                             0,
+                                             db_index,
+                                             host_buf,
+                                             host_len,
+                                             origin_file,
+                                             origin_file_len,
+                                             origin_line,
+                                             func_buf,
+                                             func_len,
+                                             INSPECTOR_REDIS_FLAG_NONE);
+            }
+        } else if (record) {
             inspector_bridge_record_dropped_redis();
         }
     }
@@ -7928,12 +8266,13 @@ static void inspector_on_predis_execute_command_begin(zend_execute_data *ex)
 
 static void inspector_on_predis_execute_raw_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
+    const bool record = g_req_active && INSPECTOR_G(enabled) && inspector_bridge_is_request_active();
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
-    if (!INSPECTOR_G(enabled) || !inspector_bridge_is_request_active() ||
-        inspector_has_active_predis_batch_on_fiber() || ZEND_CALL_NUM_ARGS(ex) < 1) {
+    if (!INSPECTOR_G(enabled) || inspector_has_active_predis_batch_on_fiber() ||
+        ZEND_CALL_NUM_ARGS(ex) < 1) {
         return;
     }
 
@@ -7950,12 +8289,15 @@ static void inspector_on_predis_execute_raw_begin(zend_execute_data *ex)
     }
     const char *cmd_str = Z_STRVAL_P(cmd_el);
     const size_t cmd_len = Z_STRLEN_P(cmd_el);
+    bool is_select = (cmd_len == 6 && strncasecmp(cmd_str, "SELECT", 6) == 0);
+    if (!record && !is_select) {
+        return;
+    }
 
     char num_key_buf[32];
     const char *key_str = "";
     size_t key_len = 0;
     uint16_t key_count = 0;
-    bool is_select = (cmd_len == 6 && strncasecmp(cmd_str, "SELECT", 6) == 0);
     uint16_t select_db = 0;
     bool has_select_db = false;
 
@@ -7973,6 +8315,10 @@ static void inspector_on_predis_execute_raw_begin(zend_execute_data *ex)
             &key_str, &key_len, &key_count);
     }
 
+    if (!record && !has_select_db) {
+        return;
+    }
+
     char host_buf[128];
     size_t host_len = 0;
     uint16_t db_index = 0;
@@ -7982,51 +8328,53 @@ static void inspector_on_predis_execute_raw_begin(zend_execute_data *ex)
             Z_OBJ(ex->This), host_buf, sizeof(host_buf), &host_len, &db_index);
     }
 
-    const char *origin_file = "";
-    size_t origin_file_len = 0;
-    uint32_t origin_line = 0;
-    char func_buf[256];
-    size_t func_len = 0;
-    inspector_resolve_origin(
-        ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
-
     inspector_redis_frame_t frame;
     memset(&frame, 0, sizeof(frame));
     frame.ex = ex;
     frame.fiber = EG(active_fiber);
     frame.client = INSPECTOR_REDIS_CLIENT_PREDIS;
-    frame.lookup_mode = inspector_redis_lookup_mode_for_cmd(cmd_str, cmd_len);
+    frame.record_span = record;
+    frame.lookup_mode = record ? inspector_redis_lookup_mode_for_cmd(cmd_str, cmd_len) : 0;
     frame.is_predis_raw = true;
     frame.is_select = is_select && has_select_db;
     frame.select_db = select_db;
     frame.conn_obj = conn_obj;
 
     if (inspector_redis_frame_push(&frame)) {
-        inspector_bridge_redis_begin((uintptr_t)ex,
-                                     INSPECTOR_REDIS_CLIENT_PREDIS,
-                                     cmd_str,
-                                     cmd_len,
-                                     key_str,
-                                     key_len,
-                                     key_count,
-                                     0,
-                                     db_index,
-                                     host_buf,
-                                     host_len,
-                                     origin_file,
-                                     origin_file_len,
-                                     origin_line,
-                                     func_buf,
-                                     func_len,
-                                     INSPECTOR_REDIS_FLAG_NONE);
-    } else {
+        if (record) {
+            const char *origin_file = "";
+            size_t origin_file_len = 0;
+            uint32_t origin_line = 0;
+            char func_buf[256];
+            size_t func_len = 0;
+            inspector_resolve_origin(
+                ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+            inspector_bridge_redis_begin((uintptr_t)ex,
+                                         INSPECTOR_REDIS_CLIENT_PREDIS,
+                                         cmd_str,
+                                         cmd_len,
+                                         key_str,
+                                         key_len,
+                                         key_count,
+                                         0,
+                                         db_index,
+                                         host_buf,
+                                         host_len,
+                                         origin_file,
+                                         origin_file_len,
+                                         origin_line,
+                                         func_buf,
+                                         func_len,
+                                         INSPECTOR_REDIS_FLAG_NONE);
+        }
+    } else if (record) {
         inspector_bridge_record_dropped_redis();
     }
 }
 
 static void inspector_on_predis_cmd_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
     inspector_redis_frame_t frame = {0};
     if (inspector_redis_frame_pop(ex, &frame)) {
         uint8_t result_flags = INSPECTOR_REDIS_FLAG_NONE;
@@ -8053,11 +8401,15 @@ static void inspector_on_predis_cmd_end(zend_execute_data *ex, zval *retval)
                     conn->has_db_override = true;
                 }
             }
-            result_flags |= inspector_redis_eval_hit_miss(frame.lookup_mode, retval);
+            if (frame.record_span) {
+                result_flags |= inspector_redis_eval_hit_miss(frame.lookup_mode, retval);
+            }
         }
-        (void)inspector_bridge_redis_end((uintptr_t)ex, result_flags, false, 0);
+        if (frame.record_span && g_req_active) {
+            (void)inspector_bridge_redis_end((uintptr_t)ex, result_flags, false, 0);
+        }
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
 }
@@ -8183,12 +8535,12 @@ static void inspector_predis_scan_queued_selects(zval *cmds_zv,
 
 static void inspector_on_predis_pipeline_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
+    const bool record = g_req_active && INSPECTOR_G(enabled) && inspector_bridge_is_request_active();
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
-    if (!INSPECTOR_G(enabled) || !inspector_bridge_is_request_active() ||
-        inspector_has_active_predis_batch_on_fiber()) {
+    if (!INSPECTOR_G(enabled) || inspector_has_active_predis_batch_on_fiber()) {
         return;
     }
 
@@ -8197,6 +8549,7 @@ static void inspector_on_predis_pipeline_begin(zend_execute_data *ex)
     frame.ex = ex;
     frame.fiber = EG(active_fiber);
     frame.client = INSPECTOR_REDIS_CLIENT_PREDIS;
+    frame.record_span = record;
     frame.is_predis_batch = true;
 
     uint16_t batch_size = 0;
@@ -8205,6 +8558,11 @@ static void inspector_on_predis_pipeline_begin(zend_execute_data *ex)
         batch_size = inspector_zval_count_elements(cmds_zv);
         inspector_predis_scan_queued_selects(
             cmds_zv, &frame.selects);
+    }
+
+    if (!record && frame.selects.count == 0) {
+        free(frame.selects.items);
+        return;
     }
 
     char host_buf[128];
@@ -8225,41 +8583,44 @@ static void inspector_on_predis_pipeline_begin(zend_execute_data *ex)
     const char *cmd_str = is_atomic ? "EXEC" : "PIPELINE";
     const size_t cmd_len = is_atomic ? 4 : 8;
 
-    const char *origin_file = "";
-    size_t origin_file_len = 0;
-    uint32_t origin_line = 0;
-    char func_buf[256];
-    size_t func_len = 0;
-    inspector_resolve_origin(
-        ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
-
     if (inspector_redis_frame_push(&frame)) {
-        inspector_bridge_redis_begin((uintptr_t)ex,
-                                     INSPECTOR_REDIS_CLIENT_PREDIS,
-                                     cmd_str,
-                                     cmd_len,
-                                     "",
-                                     0,
-                                     batch_size,
-                                     batch_size,
-                                     db_index,
-                                     host_buf,
-                                     host_len,
-                                     origin_file,
-                                     origin_file_len,
-                                     origin_line,
-                                     func_buf,
-                                     func_len,
-                                     INSPECTOR_REDIS_FLAG_PIPELINE | INSPECTOR_REDIS_FLAG_BATCH);
+        if (record) {
+            const char *origin_file = "";
+            size_t origin_file_len = 0;
+            uint32_t origin_line = 0;
+            char func_buf[256];
+            size_t func_len = 0;
+            inspector_resolve_origin(
+                ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+            inspector_bridge_redis_begin((uintptr_t)ex,
+                                         INSPECTOR_REDIS_CLIENT_PREDIS,
+                                         cmd_str,
+                                         cmd_len,
+                                         "",
+                                         0,
+                                         batch_size,
+                                         batch_size,
+                                         db_index,
+                                         host_buf,
+                                         host_len,
+                                         origin_file,
+                                         origin_file_len,
+                                         origin_line,
+                                         func_buf,
+                                         func_len,
+                                         INSPECTOR_REDIS_FLAG_PIPELINE | INSPECTOR_REDIS_FLAG_BATCH);
+        }
     } else {
         free(frame.selects.items);
-        inspector_bridge_record_dropped_redis();
+        if (record) {
+            inspector_bridge_record_dropped_redis();
+        }
     }
 }
 
 static void inspector_on_predis_pipeline_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
     inspector_redis_frame_t frame = {0};
     if (inspector_redis_frame_pop(ex, &frame)) {
         const bool is_err = (EG(exception) != NULL) ||
@@ -8297,9 +8658,11 @@ static void inspector_on_predis_pipeline_end(zend_execute_data *ex, zval *retval
             }
         }
         free(frame.selects.items);
-        (void)inspector_bridge_redis_end((uintptr_t)ex, result_flags, false, batch_override);
+        if (frame.record_span && g_req_active) {
+            (void)inspector_bridge_redis_end((uintptr_t)ex, result_flags, false, batch_override);
+        }
     }
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
 }
@@ -8312,12 +8675,13 @@ static bool inspector_predis_exec_strategy(const zend_string *scope)
 
 static void inspector_on_predis_tx_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
+    const bool record = g_req_active && INSPECTOR_G(enabled) && inspector_bridge_is_request_active();
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
-    if (!INSPECTOR_G(enabled) || !inspector_bridge_is_request_active() ||
-        inspector_has_active_predis_batch_on_fiber() || Z_TYPE(ex->This) != IS_OBJECT) {
+    if (!INSPECTOR_G(enabled) || inspector_has_active_predis_batch_on_fiber() ||
+        Z_TYPE(ex->This) != IS_OBJECT) {
         return;
     }
 
@@ -8350,6 +8714,7 @@ static void inspector_on_predis_tx_begin(zend_execute_data *ex)
     frame.ex = ex;
     frame.fiber = EG(active_fiber);
     frame.client = INSPECTOR_REDIS_CLIENT_PREDIS;
+    frame.record_span = record;
     frame.is_predis_batch = true;
 
     uint16_t batch_size = 0;
@@ -8358,6 +8723,11 @@ static void inspector_on_predis_tx_begin(zend_execute_data *ex)
         batch_size = inspector_zval_count_elements(p_cmds);
         inspector_predis_scan_queued_selects(
             p_cmds, &frame.selects);
+    }
+
+    if (!record && frame.selects.count == 0) {
+        free(frame.selects.items);
+        return;
     }
 
     char host_buf[128];
@@ -8369,49 +8739,52 @@ static void inspector_on_predis_tx_begin(zend_execute_data *ex)
             Z_OBJ_P(p_client), host_buf, sizeof(host_buf), &host_len, &db_index);
     }
 
-    const char *origin_file = "";
-    size_t origin_file_len = 0;
-    uint32_t origin_line = 0;
-    char func_buf[256];
-    size_t func_len = 0;
-    inspector_resolve_origin(
-        ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
-
     if (inspector_redis_frame_push(&frame)) {
-        inspector_bridge_redis_begin((uintptr_t)ex,
-                                     INSPECTOR_REDIS_CLIENT_PREDIS,
-                                     "EXEC",
-                                     4,
-                                     "",
-                                     0,
-                                     batch_size,
-                                     batch_size,
-                                     db_index,
-                                     host_buf,
-                                     host_len,
-                                     origin_file,
-                                     origin_file_len,
-                                     origin_line,
-                                     func_buf,
-                                     func_len,
-                                     INSPECTOR_REDIS_FLAG_PIPELINE | INSPECTOR_REDIS_FLAG_BATCH);
+        if (record) {
+            const char *origin_file = "";
+            size_t origin_file_len = 0;
+            uint32_t origin_line = 0;
+            char func_buf[256];
+            size_t func_len = 0;
+            inspector_resolve_origin(
+                ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+            inspector_bridge_redis_begin((uintptr_t)ex,
+                                         INSPECTOR_REDIS_CLIENT_PREDIS,
+                                         "EXEC",
+                                         4,
+                                         "",
+                                         0,
+                                         batch_size,
+                                         batch_size,
+                                         db_index,
+                                         host_buf,
+                                         host_len,
+                                         origin_file,
+                                         origin_file_len,
+                                         origin_line,
+                                         func_buf,
+                                         func_len,
+                                         INSPECTOR_REDIS_FLAG_PIPELINE | INSPECTOR_REDIS_FLAG_BATCH);
+        }
     } else {
         free(frame.selects.items);
-        inspector_bridge_record_dropped_redis();
+        if (record) {
+            inspector_bridge_record_dropped_redis();
+        }
     }
 }
 
 static void inspector_on_predis_disconnect_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
-    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
+    if (g_req_active && inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
 }
 
 static void inspector_on_predis_disconnect_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
+    if (UNEXPECTED(!g_session_tracking || g_in_internal_probe)) return;
     if (Z_TYPE(ex->This) == IS_OBJECT) {
         inspector_redis_conn_t *conn = inspector_redis_get_conn(Z_OBJ(ex->This), false);
         if (conn != NULL) {
@@ -8439,7 +8812,9 @@ static zend_observer_fcall_handlers inspector_observer_init(zend_execute_data *e
 
     const uint8_t mode = inspector_mode_from_str(INSPECTOR_G(mode));
 #if PHP_VERSION_ID < 80400
-    if (INSPECTOR_G(alloc_tracking) && func->type == ZEND_INTERNAL_FUNCTION &&
+    /* The peak-only worker hook also switches ZendMM to a custom heap. */
+    if ((INSPECTOR_G(alloc_tracking) || INSPECTOR_G(trigger_memory_mb) > 0) &&
+        func->type == ZEND_INTERNAL_FUNCTION &&
         func->common.scope == NULL &&
         zend_string_equals_literal_ci(func->common.function_name, "gc_mem_caches")) {
         handlers.begin = inspector_legacy_gc_begin;
@@ -8918,6 +9293,8 @@ static PHP_INI_MH(OnUpdateSampleRate)
 PHP_INI_BEGIN()
     STD_PHP_INI_BOOLEAN("inspector.enabled", "0", PHP_INI_SYSTEM,
         OnUpdateBool, enabled, zend_inspector_globals, inspector_globals)
+    STD_PHP_INI_BOOLEAN("inspector.worker_mode", "0", PHP_INI_SYSTEM | PHP_INI_PERDIR,
+        OnUpdateBool, worker_mode, zend_inspector_globals, inspector_globals)
     STD_PHP_INI_BOOLEAN("inspector.memory_enabled", "0", PHP_INI_SYSTEM,
         OnUpdateBool, memory_enabled, zend_inspector_globals, inspector_globals)
     STD_PHP_INI_BOOLEAN("inspector.alloc_tracking", "0", PHP_INI_SYSTEM,
@@ -8974,6 +9351,7 @@ static PHP_GINIT_FUNCTION(inspector)
     ZEND_TSRMLS_CACHE_UPDATE();
 #endif
     inspector_globals->enabled = false;
+    inspector_globals->worker_mode = false;
     inspector_globals->memory_enabled = false;
     inspector_globals->alloc_tracking = false;
     inspector_globals->mode = NULL;
@@ -8998,6 +9376,594 @@ static PHP_GINIT_FUNCTION(inspector)
     inspector_globals->service_name = NULL;
     inspector_globals->propagate_traceparent = false;
     inspector_globals->propagate_hosts = NULL;
+}
+
+static void inspector_init_persistent_tables(void)
+{
+    if (!g_seen_curl_handles_init) {
+        zend_hash_init(&g_seen_curl_handles, 16, NULL, NULL, 0);
+        g_seen_curl_handles_init = true;
+    }
+    if (INSPECTOR_G(distributed_tracing) && INSPECTOR_G(propagate_traceparent) &&
+        !g_curl_hdr_state_init) {
+        inspector_install_curl_setopt_array_wrapper();
+        zend_hash_init(&g_curl_hdr_state, 16, NULL, inspector_curl_hdr_state_dtor, 0);
+        g_curl_hdr_state_init = true;
+    }
+    if (!g_multi_handles_init) {
+        zend_hash_init(&g_multi_handles, 16, NULL, inspector_multi_handle_dtor, 0);
+        g_multi_handles_init = true;
+    }
+    if (!g_vendor_curl_cbs_init) {
+        zend_hash_init(&g_vendor_curl_cbs, 8, NULL, NULL, 0);
+        g_vendor_curl_cbs_init = true;
+    }
+    if (!g_mysqli_stmts_init) {
+        zend_hash_init(&g_mysqli_stmts, 16, NULL, ZVAL_PTR_DTOR, 0);
+        g_mysqli_stmts_init = true;
+    }
+    if (!g_pgsql_conns_init) {
+        zend_hash_init(&g_pgsql_conns, 8, NULL, inspector_pgsql_conn_dtor, 0);
+        g_pgsql_conns_init = true;
+    }
+    if (!g_pgsql_fallback_stmts_init) {
+        zend_hash_init(&g_pgsql_fallback_stmts, 8, NULL, inspector_free_cstr_ptr_dtor, 1);
+        g_pgsql_fallback_stmts_init = true;
+    }
+    if (!g_redis_conns_init) {
+        zend_hash_init(&g_redis_conns, 8, NULL, inspector_redis_conn_dtor, 0);
+        g_redis_conns_init = true;
+    }
+}
+
+static void inspector_init_per_trace_tables(void)
+{
+    if (!g_multi_pending_init) {
+        zend_hash_init(&g_multi_pending, 16, NULL, inspector_multi_pending_dtor, 0);
+        g_multi_pending_init = true;
+    }
+    if (!g_mysqli_multi_batches_init) {
+        zend_hash_init(&g_mysqli_multi_batches, 8, NULL, NULL, 0);
+        g_mysqli_multi_batches_init = true;
+    }
+    if (!g_mysqli_async_pending_init) {
+        zend_hash_init(&g_mysqli_async_pending, 8, NULL, inspector_mysqli_async_entry_dtor, 0);
+        g_mysqli_async_pending_init = true;
+    }
+    if (!g_seen_exceptions_init) {
+        zend_hash_init(&g_seen_exceptions, 16, NULL, NULL, 0);
+        g_seen_exceptions_init = true;
+    }
+}
+
+static void inspector_clear_per_trace_state(bool finalize_async)
+{
+    inspector_clear_seen_exceptions();
+    inspector_clear_redis_frames();
+    inspector_clear_mysqli_async_pending(finalize_async);
+    inspector_drain_pgsql_async_all(finalize_async);
+    g_fatal_cand_count = 0;
+    g_formatted_exception_idx = -1;
+    g_curl_exec_depth = 0;
+    g_curl_exec_fn = NULL;
+    g_curl_multi_exec_depth = 0;
+    g_curl_multi_exec_fn = NULL;
+    g_curl_multi_cb_err_marked = false;
+    g_curl_cb_depth = 0;
+    inspector_clear_mysqli_direct_stack();
+    inspector_clear_mysqli_prep_stack();
+    inspector_clear_mysqli_next_res_stack();
+    inspector_clear_mysqli_reap_stack();
+    inspector_clear_mysqli_multi_batches();
+    inspector_clear_pgsql_frames();
+    inspector_clear_multi_pending();
+    inspector_clear_setopt_arr_snaps();
+    inspector_clear_wrapped_setopt_arr_ex();
+}
+
+static void inspector_teardown_all_tables(bool finalize_async)
+{
+    inspector_clear_per_trace_state(finalize_async);
+    inspector_clear_redis_conns();
+    inspector_clear_pgsql_conns(finalize_async);
+    inspector_clear_mysqli_stmts();
+    inspector_clear_multi_handles();
+    inspector_clear_vendor_curl_cbs();
+    inspector_clear_curl_hdr_state();
+    inspector_clear_seen_curl_handles();
+}
+
+static void inspector_fill_trigger_config(inspector_trigger_config_t *tcfg)
+{
+    memset(tcfg, 0, sizeof(*tcfg));
+    tcfg->mode = INSPECTOR_G(trigger_mode);
+    tcfg->header_name = INSPECTOR_G(trigger_header);
+    tcfg->query_param = INSPECTOR_G(trigger_query);
+    tcfg->cookie_name = INSPECTOR_G(trigger_cookie);
+    tcfg->token = INSPECTOR_G(trigger_token);
+    tcfg->slow_ms = (INSPECTOR_G(trigger_slow_ms) > 0) ? (uint64_t)INSPECTOR_G(trigger_slow_ms) : 0;
+    tcfg->memory_mb =
+        (INSPECTOR_G(trigger_memory_mb) > 0) ? (uint64_t)INSPECTOR_G(trigger_memory_mb) : 0;
+    tcfg->on_error = INSPECTOR_G(trigger_on_error);
+    tcfg->on_n_plus_one = INSPECTOR_G(trigger_on_n_plus_one);
+    tcfg->on_traceparent = INSPECTOR_G(trigger_on_traceparent);
+    tcfg->sample_rate = INSPECTOR_G(sample_rate);
+    tcfg->include_uris = INSPECTOR_G(include_uris);
+    tcfg->exclude_uris = INSPECTOR_G(exclude_uris);
+}
+
+static bool inspector_header_key_matches(const char *key,
+                                         size_t key_len,
+                                         const char *want,
+                                         size_t want_len,
+                                         const char *env_want,
+                                         size_t env_want_len)
+{
+    if (want != NULL && want_len > 0 && key_len == want_len &&
+        strncasecmp(key, want, want_len) == 0) {
+        return true;
+    }
+    if (env_want != NULL && env_want_len > 0 && key_len == env_want_len &&
+        strncasecmp(key, env_want, env_want_len) == 0) {
+        return true;
+    }
+    return false;
+}
+
+static bool inspector_lookup_header_array(HashTable *ht,
+                                          const char *header_name,
+                                          const char **out_val,
+                                          size_t *out_len)
+{
+    *out_val = "";
+    *out_len = 0;
+    if (ht == NULL || header_name == NULL || header_name[0] == '\0') {
+        return false;
+    }
+    const size_t want_len = strlen(header_name);
+    char env_key[128];
+    const size_t env_key_len =
+        inspector_bridge_header_env_key(header_name, env_key, sizeof(env_key));
+
+    zend_string *k = NULL;
+    zval *v = NULL;
+    ZEND_HASH_FOREACH_STR_KEY_VAL(ht, k, v) {
+        if (k == NULL || v == NULL) {
+            continue;
+        }
+        if (!inspector_header_key_matches(
+                ZSTR_VAL(k), ZSTR_LEN(k), header_name, want_len, env_key, env_key_len)) {
+            continue;
+        }
+        ZVAL_DEREF(v);
+        if (Z_TYPE_P(v) == IS_STRING && Z_STRLEN_P(v) > 0) {
+            *out_val = Z_STRVAL_P(v);
+            *out_len = Z_STRLEN_P(v);
+            return true;
+        }
+        if (Z_TYPE_P(v) == IS_ARRAY) {
+            zval *first = zend_hash_index_find(Z_ARRVAL_P(v), 0);
+            if (first != NULL) {
+                ZVAL_DEREF(first);
+                if (Z_TYPE_P(first) == IS_STRING && Z_STRLEN_P(first) > 0) {
+                    *out_val = Z_STRVAL_P(first);
+                    *out_len = Z_STRLEN_P(first);
+                    return true;
+                }
+            }
+        }
+    } ZEND_HASH_FOREACH_END();
+    return false;
+}
+
+static void inspector_fill_sapi_meta(inspector_request_meta_t *meta,
+                                     char **env_uri_out,
+                                     char **env_method_out)
+{
+    *env_uri_out = sapi_getenv("REQUEST_URI", sizeof("REQUEST_URI") - 1);
+    *env_method_out = NULL;
+    if (SG(request_info).request_method != NULL && SG(request_info).request_method[0] != '\0') {
+        meta->method = SG(request_info).request_method;
+    } else {
+        *env_method_out = sapi_getenv("REQUEST_METHOD", sizeof("REQUEST_METHOD") - 1);
+        meta->method = (*env_method_out != NULL && (*env_method_out)[0] != '\0') ? *env_method_out : "CLI";
+    }
+
+    if (*env_uri_out != NULL && (*env_uri_out)[0] != '\0') {
+        meta->uri = *env_uri_out;
+    } else if (SG(request_info).request_uri != NULL && SG(request_info).request_uri[0] != '\0') {
+        meta->uri = SG(request_info).request_uri;
+    } else if (SG(request_info).path_translated != NULL) {
+        meta->uri = SG(request_info).path_translated;
+    } else {
+        meta->uri = "";
+    }
+    meta->peak_memory_bytes = (uint64_t)zend_memory_peak_usage(1);
+}
+
+typedef struct inspector_frame_vec_t {
+    uintptr_t stack[128];
+    uintptr_t *data;
+    size_t count;
+    size_t cap;
+} inspector_frame_vec_t;
+
+static void inspector_frame_vec_init(inspector_frame_vec_t *v)
+{
+    v->data = v->stack;
+    v->count = 0;
+    v->cap = 128;
+}
+
+static void inspector_frame_vec_free(inspector_frame_vec_t *v)
+{
+    if (v->data != v->stack) {
+        free(v->data);
+    }
+    v->data = v->stack;
+    v->count = 0;
+    v->cap = 128;
+}
+
+static void inspector_frame_vec_push(inspector_frame_vec_t *v, uintptr_t frame_id)
+{
+    if (v->count >= 65536) {
+        return;
+    }
+    if (v->count == v->cap) {
+        const size_t new_cap = v->cap * 2;
+        uintptr_t *next = (uintptr_t *)malloc(new_cap * sizeof(uintptr_t));
+        if (next == NULL) {
+            return;
+        }
+        memcpy(next, v->data, v->count * sizeof(uintptr_t));
+        if (v->data != v->stack) {
+            free(v->data);
+        }
+        v->data = next;
+        v->cap = new_cap;
+    }
+    v->data[v->count++] = frame_id;
+}
+
+static void inspector_collect_chain_frames(inspector_frame_vec_t *v,
+                                           const zend_execute_data *start_ex)
+{
+    const zend_execute_data *p = start_ex;
+    while (p != NULL) {
+        inspector_frame_vec_push(v, (uintptr_t)p);
+        p = p->prev_execute_data;
+    }
+}
+
+PHP_FUNCTION(inspector_begin)
+{
+    char *method = NULL;
+    size_t method_len = 0;
+    char *uri = NULL;
+    size_t uri_len = 0;
+    char *traceparent = NULL;
+    size_t traceparent_len = 0;
+    HashTable *headers = NULL;
+
+    ZEND_PARSE_PARAMETERS_START(0, 4)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_STRING(method, method_len)
+        Z_PARAM_STRING(uri, uri_len)
+        Z_PARAM_STRING_OR_NULL(traceparent, traceparent_len)
+        Z_PARAM_ARRAY_HT_OR_NULL(headers)
+    ZEND_PARSE_PARAMETERS_END();
+
+    g_worker_managed = true;
+    g_job_had_fatal = false;
+
+    if (!INSPECTOR_G(enabled)) {
+        RETURN_FALSE;
+    }
+
+    /* Cleanly discard any un-flushed prior trace (e.g. auto-started RINIT trace
+     * when worker_mode=0, or a previous job whose flush/reset was skipped). */
+    if (g_req_active) {
+        inspector_mm_uninstall();
+        g_req_alloc_enabled = false;
+        g_req_active = false;
+        g_req_memory_enabled = false;
+        g_worker_trace_open = false;
+        inspector_clear_per_trace_state(false);
+        inspector_bridge_reset_request(true);
+    }
+
+    if (!g_session_tracking) {
+        inspector_init_persistent_tables();
+        g_session_tracking = true;
+    }
+
+    if (method == NULL || method_len == 0) {
+        memcpy(g_worker_method, "WORKER", sizeof("WORKER"));
+    } else {
+        const size_t n = (method_len < sizeof(g_worker_method) - 1) ? method_len
+                                                                     : (sizeof(g_worker_method) - 1);
+        memcpy(g_worker_method, method, n);
+        g_worker_method[n] = '\0';
+    }
+
+    if (uri == NULL || uri_len == 0) {
+        memcpy(g_worker_uri, "/", sizeof("/"));
+    } else {
+        const size_t n =
+            (uri_len < sizeof(g_worker_uri) - 1) ? uri_len : (sizeof(g_worker_uri) - 1);
+        memcpy(g_worker_uri, uri, n);
+        g_worker_uri[n] = '\0';
+    }
+    const size_t eff_uri_len = strlen(g_worker_uri);
+
+    const bool zend_mm_ok = is_zend_mm();
+    const bool want_alloc_buf = INSPECTOR_G(alloc_tracking) && zend_mm_ok;
+    const bool want_mem_buf = (INSPECTOR_G(memory_enabled) || want_alloc_buf) && zend_mm_ok;
+    if (inspector_bridge_is_alloc_enabled() != want_alloc_buf) {
+        (void)inspector_bridge_set_alloc_enabled(want_alloc_buf);
+    }
+    if (inspector_bridge_is_memory_enabled() != want_mem_buf) {
+        (void)inspector_bridge_set_memory_enabled(want_mem_buf);
+    }
+    const bool alloc_ready = want_alloc_buf && inspector_bridge_is_alloc_enabled();
+    const bool mem_ready = want_mem_buf && inspector_bridge_is_memory_enabled();
+
+    inspector_trigger_config_t tcfg;
+    inspector_fill_trigger_config(&tcfg);
+
+    const char *hdr_val = "";
+    size_t hdr_val_len = 0;
+    if (headers != NULL && tcfg.header_name != NULL && tcfg.header_name[0] != '\0') {
+        (void)inspector_lookup_header_array(headers, tcfg.header_name, &hdr_val, &hdr_val_len);
+    }
+
+    const char *tp_val = "";
+    size_t tp_val_len = 0;
+    if (INSPECTOR_G(distributed_tracing)) {
+        if (traceparent != NULL && traceparent_len > 0) {
+            tp_val = traceparent;
+            tp_val_len = traceparent_len;
+        } else if (headers != NULL) {
+            (void)inspector_lookup_header_array(headers, "traceparent", &tp_val, &tp_val_len);
+        }
+    }
+
+    char qry_buf[512];
+    const char *qry_val = "";
+    size_t qry_val_len = 0;
+    if (tcfg.query_param != NULL && tcfg.query_param[0] != '\0' && eff_uri_len > 0) {
+        qry_val_len = inspector_bridge_extract_query_param_uri(
+            g_worker_uri, eff_uri_len, tcfg.query_param, qry_buf, sizeof(qry_buf));
+        if (qry_val_len > 0) {
+            qry_val = qry_buf;
+        }
+    }
+
+    char cki_buf[512];
+    const char *cki_val = "";
+    size_t cki_val_len = 0;
+    if (headers != NULL && tcfg.cookie_name != NULL && tcfg.cookie_name[0] != '\0') {
+        const char *cookie_hdr = "";
+        size_t cookie_hdr_len = 0;
+        if (inspector_lookup_header_array(headers, "Cookie", &cookie_hdr, &cookie_hdr_len)) {
+            cki_val_len = inspector_bridge_extract_cookie_value(
+                cookie_hdr, cookie_hdr_len, tcfg.cookie_name, cki_buf, sizeof(cki_buf));
+            if (cki_val_len > 0) {
+                cki_val = cki_buf;
+            }
+        }
+    }
+
+    const uint8_t mode = inspector_mode_from_str(INSPECTOR_G(mode));
+    const char *svc_name = INSPECTOR_G(service_name) ? INSPECTOR_G(service_name) : "";
+    const size_t start_mem_cur = zend_memory_usage(0);
+    g_worker_peak_mem = start_mem_cur;
+    g_worker_start_proc_peak = zend_memory_peak_usage(0);
+    const int64_t start_mem = mem_ready ? (int64_t)start_mem_cur : 0;
+
+    const bool active = inspector_bridge_request_begin_worker(
+        true,
+        mode,
+        start_mem,
+        &tcfg,
+        g_worker_uri,
+        eff_uri_len,
+        hdr_val,
+        hdr_val_len,
+        qry_val,
+        qry_val_len,
+        cki_val,
+        cki_val_len,
+        INSPECTOR_G(distributed_tracing),
+        tp_val,
+        tp_val_len,
+        svc_name,
+        strlen(svc_name),
+        (uintptr_t)EG(current_fiber_context));
+
+    if (active) {
+        inspector_init_per_trace_tables();
+        g_req_active = true;
+        g_worker_trace_open = true;
+        g_req_memory_enabled = mem_ready;
+
+        inspector_frame_vec_t pre_frames;
+        inspector_frame_vec_init(&pre_frames);
+        inspector_collect_chain_frames(
+            &pre_frames, (execute_data != NULL) ? execute_data->prev_execute_data : NULL);
+        for (zend_fiber *fib = EG(active_fiber); fib != NULL && fib->caller != NULL;) {
+            zend_fiber_context *caller_ctx = fib->caller;
+            const zend_execute_data *top = caller_ctx->top_observed_frame;
+            if (top == NULL && caller_ctx->kind == zend_ce_fiber) {
+                top = zend_fiber_from_context(caller_ctx)->execute_data;
+            }
+            inspector_collect_chain_frames(&pre_frames, top);
+            fib = (caller_ctx->kind == zend_ce_fiber) ? zend_fiber_from_context(caller_ctx) : NULL;
+        }
+        inspector_bridge_set_pre_begin_frames(pre_frames.data, pre_frames.count);
+        inspector_frame_vec_free(&pre_frames);
+
+        if (alloc_ready) {
+            if (inspector_mm_install(false)) {
+                g_req_alloc_enabled = true;
+                if (g_alloc_start_mem > 0 && (size_t)g_alloc_start_mem > g_worker_peak_mem) {
+                    g_worker_peak_mem = (size_t)g_alloc_start_mem;
+                }
+                inspector_bridge_sync_request_begin_memory(g_alloc_start_mem, 0, 0);
+            } else {
+                g_req_alloc_enabled = false;
+                (void)inspector_bridge_set_alloc_enabled(false);
+                if (!INSPECTOR_G(memory_enabled)) {
+                    (void)inspector_bridge_set_memory_enabled(false);
+                    g_req_memory_enabled = false;
+                }
+            }
+        } else if (INSPECTOR_G(trigger_memory_mb) > 0 && zend_mm_ok) {
+            /* Track exact per-job peak memory when trigger_memory_mb is configured,
+             * without enabling alloc_tracking samples or mutating memory_get_peak_usage(). */
+            (void)inspector_mm_install(true);
+            g_req_alloc_enabled = false;
+        }
+    } else {
+        g_req_active = false;
+        g_worker_trace_open = false;
+        g_req_memory_enabled = false;
+        g_req_alloc_enabled = false;
+    }
+
+    RETURN_BOOL(active);
+}
+
+PHP_FUNCTION(inspector_flush)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+
+    g_worker_managed = true;
+
+    if (!g_req_active) {
+        g_worker_trace_open = false;
+        g_job_had_fatal = false;
+        g_worker_peak_mem = 0;
+        g_worker_start_proc_peak = 0;
+        inspector_bridge_clear_completed_trace_data();
+        RETURN_FALSE;
+    }
+
+    const bool was_worker_job = g_worker_trace_open;
+    const bool req_mem = g_req_memory_enabled;
+    const bool req_alloc = g_req_alloc_enabled;
+    const size_t cur_mem_u = zend_memory_usage(0);
+    if (cur_mem_u > g_worker_peak_mem) {
+        g_worker_peak_mem = cur_mem_u;
+    }
+    const size_t proc_peak_now = zend_memory_peak_usage(0);
+    if (proc_peak_now > g_worker_start_proc_peak && proc_peak_now > g_worker_peak_mem) {
+        g_worker_peak_mem = proc_peak_now;
+    }
+    const int64_t cur_mem = (req_mem || req_alloc) ? (int64_t)cur_mem_u : 0;
+
+    inspector_frame_vec_t anc_frames;
+    inspector_frame_vec_init(&anc_frames);
+    inspector_collect_chain_frames(
+        &anc_frames, (execute_data != NULL) ? execute_data->prev_execute_data : NULL);
+    if (anc_frames.count > 0) {
+        inspector_bridge_close_ancestor_frames(
+            anc_frames.data,
+            anc_frames.count,
+            cur_mem,
+            req_alloc ? g_alloc_bytes : 0,
+            req_alloc ? g_alloc_count : 0);
+    }
+    for (zend_fiber *fib = EG(active_fiber); fib != NULL && fib->caller != NULL;) {
+        zend_fiber_context *caller_ctx = fib->caller;
+        const zend_execute_data *top = caller_ctx->top_observed_frame;
+        if (top == NULL && caller_ctx->kind == zend_ce_fiber) {
+            top = zend_fiber_from_context(caller_ctx)->execute_data;
+        }
+        anc_frames.count = 0;
+        inspector_collect_chain_frames(&anc_frames, top);
+        if (anc_frames.count > 0) {
+            inspector_bridge_close_fiber_ancestor_frames(
+                (uintptr_t)caller_ctx,
+                anc_frames.data,
+                anc_frames.count,
+                cur_mem,
+                req_alloc ? g_alloc_bytes : 0,
+                req_alloc ? g_alloc_count : 0);
+        }
+        fib = (caller_ctx->kind == zend_ce_fiber) ? zend_fiber_from_context(caller_ctx) : NULL;
+    }
+    inspector_frame_vec_free(&anc_frames);
+
+    const uint64_t end_alloc_bytes = req_alloc ? g_alloc_bytes : 0;
+    const uint64_t end_alloc_count = req_alloc ? g_alloc_count : 0;
+    const int64_t end_mem_pre_clear = req_alloc ? (int64_t)zend_memory_usage(0) : 0;
+    inspector_mm_uninstall();
+    g_req_alloc_enabled = false;
+
+    inspector_clear_per_trace_state(true);
+    g_req_active = false;
+    g_req_memory_enabled = false;
+    g_worker_trace_open = false;
+    g_job_had_fatal = false;
+
+    const size_t final_mem_u = zend_memory_usage(0);
+    if (final_mem_u > g_worker_peak_mem) {
+        g_worker_peak_mem = final_mem_u;
+    }
+    const size_t proc_peak_final = zend_memory_peak_usage(0);
+    if (proc_peak_final > g_worker_start_proc_peak && proc_peak_final > g_worker_peak_mem) {
+        g_worker_peak_mem = proc_peak_final;
+    }
+
+    char *env_uri = NULL;
+    char *env_method = NULL;
+    inspector_request_meta_t meta;
+    if (was_worker_job) {
+        meta.method = g_worker_method;
+        meta.uri = g_worker_uri;
+        meta.peak_memory_bytes = (uint64_t)g_worker_peak_mem;
+    } else {
+        inspector_fill_sapi_meta(&meta, &env_uri, &env_method);
+    }
+    meta.trace_dir = INSPECTOR_G(trace_dir);
+    meta.socket_path = INSPECTOR_G(socket);
+    meta.end_memory_bytes = req_alloc ? end_mem_pre_clear : (req_mem ? (int64_t)final_mem_u : 0);
+    meta.end_alloc_bytes = end_alloc_bytes;
+    meta.end_alloc_count = end_alloc_count;
+    meta.socket_timeout_ms = (int)INSPECTOR_G(socket_timeout_ms);
+
+    const bool emitted = inspector_bridge_request_end_ex(&meta);
+    inspector_bridge_clear_completed_trace_data();
+    g_worker_peak_mem = 0;
+    g_worker_start_proc_peak = 0;
+
+    if (env_uri != NULL) {
+        efree(env_uri);
+    }
+    if (env_method != NULL) {
+        efree(env_method);
+    }
+
+    RETURN_BOOL(emitted);
+}
+
+PHP_FUNCTION(inspector_reset)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+
+    g_worker_managed = true;
+    inspector_mm_uninstall();
+    g_req_alloc_enabled = false;
+    g_req_active = false;
+    g_req_memory_enabled = false;
+    g_worker_trace_open = false;
+    g_job_had_fatal = false;
+    g_worker_peak_mem = 0;
+    g_worker_start_proc_peak = 0;
+    inspector_clear_per_trace_state(false);
+    inspector_bridge_reset_request(true);
 }
 
 PHP_FUNCTION(inspector_trigger)
@@ -9083,6 +10049,8 @@ PHP_FUNCTION(inspector_status)
 
     array_init(return_value);
     add_assoc_bool(return_value, "enabled", INSPECTOR_G(enabled));
+    add_assoc_bool(return_value, "worker_mode", INSPECTOR_G(worker_mode));
+    add_assoc_bool(return_value, "worker_managed", g_worker_managed);
     add_assoc_bool(return_value, "memory_enabled", stats.memory_enabled);
     add_assoc_bool(return_value, "alloc_tracking", alloc_active && stats.alloc_enabled);
     add_assoc_bool(return_value, "active", stats.active);
@@ -9533,6 +10501,15 @@ PHP_RINIT_FUNCTION(inspector)
 
     uint8_t mode = inspector_mode_from_str(INSPECTOR_G(mode));
     inspector_mm_uninstall();
+    g_session_tracking = false;
+    g_tracked_from_rinit = false;
+    g_worker_managed = INSPECTOR_G(worker_mode);
+    g_worker_trace_open = false;
+    g_job_had_fatal = false;
+    g_worker_peak_mem = 0;
+    g_worker_start_proc_peak = 0;
+    memcpy(g_worker_method, "WORKER", sizeof("WORKER"));
+    memcpy(g_worker_uri, "/", sizeof("/"));
     g_req_active = false;
     g_req_memory_enabled = false;
     g_req_alloc_enabled = false;
@@ -9551,25 +10528,7 @@ PHP_RINIT_FUNCTION(inspector)
     g_next_mysqli_batch_id = 1;
     g_fatal_cand_count = 0;
     g_formatted_exception_idx = -1;
-    inspector_clear_seen_curl_handles();
-    inspector_clear_setopt_arr_snaps();
-    inspector_clear_wrapped_setopt_arr_ex();
-    inspector_clear_curl_hdr_state();
-    inspector_clear_multi_pending();
-    inspector_clear_multi_handles();
-    inspector_clear_vendor_curl_cbs();
-    inspector_clear_mysqli_direct_stack();
-    inspector_clear_mysqli_prep_stack();
-    inspector_clear_mysqli_next_res_stack();
-    inspector_clear_mysqli_reap_stack();
-    inspector_clear_mysqli_stmts();
-    inspector_clear_mysqli_multi_batches();
-    inspector_clear_mysqli_async_pending(false);
-    inspector_clear_pgsql_frames();
-    inspector_clear_pgsql_conns(false);
-    inspector_clear_seen_exceptions();
-    inspector_clear_redis_conns();
-    inspector_clear_redis_frames();
+    inspector_teardown_all_tables(false);
 
     /* Reconcile effective memory & allocator buffers per worker so FPM pool php_admin_value
      * overrides and USE_ZEND_ALLOC=0 stay consistent without thrashing allocations. */
@@ -9582,22 +10541,20 @@ PHP_RINIT_FUNCTION(inspector)
     const bool alloc_ready = want_alloc_buf && inspector_bridge_is_alloc_enabled();
     const bool mem_ready = want_mem_buf && inspector_bridge_is_memory_enabled();
 
+    if (INSPECTOR_G(worker_mode)) {
+        /* Worker mode: stay idle until inspector_begin() opens a job trace.
+         * Persistent connection/statement tables stay active for worker bootstrap. */
+        if (INSPECTOR_G(enabled)) {
+            inspector_init_persistent_tables();
+            g_session_tracking = true;
+            g_tracked_from_rinit = true;
+        }
+        inspector_bridge_reset_request(false);
+        return SUCCESS;
+    }
+
     inspector_trigger_config_t tcfg;
-    memset(&tcfg, 0, sizeof(tcfg));
-    tcfg.mode = INSPECTOR_G(trigger_mode);
-    tcfg.header_name = INSPECTOR_G(trigger_header);
-    tcfg.query_param = INSPECTOR_G(trigger_query);
-    tcfg.cookie_name = INSPECTOR_G(trigger_cookie);
-    tcfg.token = INSPECTOR_G(trigger_token);
-    tcfg.slow_ms = (INSPECTOR_G(trigger_slow_ms) > 0) ? (uint64_t)INSPECTOR_G(trigger_slow_ms) : 0;
-    tcfg.memory_mb =
-        (INSPECTOR_G(trigger_memory_mb) > 0) ? (uint64_t)INSPECTOR_G(trigger_memory_mb) : 0;
-    tcfg.on_error = INSPECTOR_G(trigger_on_error);
-    tcfg.on_n_plus_one = INSPECTOR_G(trigger_on_n_plus_one);
-    tcfg.on_traceparent = INSPECTOR_G(trigger_on_traceparent);
-    tcfg.sample_rate = INSPECTOR_G(sample_rate);
-    tcfg.include_uris = INSPECTOR_G(include_uris);
-    tcfg.exclude_uris = INSPECTOR_G(exclude_uris);
+    inspector_fill_trigger_config(&tcfg);
 
     char *env_uri = NULL;
     const char *req_uri = "";
@@ -9781,37 +10738,13 @@ PHP_RINIT_FUNCTION(inspector)
     if (env_cookie != NULL) efree(env_cookie);
 
     if (g_req_active) {
-        zend_hash_init(&g_seen_curl_handles, 16, NULL, NULL, 0);
-        g_seen_curl_handles_init = true;
-        if (INSPECTOR_G(distributed_tracing) && INSPECTOR_G(propagate_traceparent)) {
-            inspector_install_curl_setopt_array_wrapper();
-            zend_hash_init(&g_curl_hdr_state, 16, NULL, inspector_curl_hdr_state_dtor, 0);
-            g_curl_hdr_state_init = true;
-        }
-        zend_hash_init(&g_multi_pending, 16, NULL, inspector_multi_pending_dtor, 0);
-        g_multi_pending_init = true;
-        zend_hash_init(&g_multi_handles, 16, NULL, inspector_multi_handle_dtor, 0);
-        g_multi_handles_init = true;
-        zend_hash_init(&g_vendor_curl_cbs, 8, NULL, NULL, 0);
-        g_vendor_curl_cbs_init = true;
-        zend_hash_init(&g_mysqli_stmts, 16, NULL, ZVAL_PTR_DTOR, 0);
-        g_mysqli_stmts_init = true;
-        zend_hash_init(&g_mysqli_multi_batches, 8, NULL, NULL, 0);
-        g_mysqli_multi_batches_init = true;
-        zend_hash_init(&g_mysqli_async_pending, 8, NULL, inspector_mysqli_async_entry_dtor, 0);
-        g_mysqli_async_pending_init = true;
-        zend_hash_init(&g_pgsql_conns, 8, NULL, inspector_pgsql_conn_dtor, 0);
-        g_pgsql_conns_init = true;
-        zend_hash_init(&g_pgsql_fallback_stmts, 8, NULL, inspector_free_cstr_ptr_dtor, 1);
-        g_pgsql_fallback_stmts_init = true;
-        g_pgsql_default_conn_wkey = 0;
-        zend_hash_init(&g_seen_exceptions, 16, NULL, NULL, 0);
-        g_seen_exceptions_init = true;
-        zend_hash_init(&g_redis_conns, 8, NULL, inspector_redis_conn_dtor, 0);
-        g_redis_conns_init = true;
+        inspector_init_persistent_tables();
+        inspector_init_per_trace_tables();
+        g_session_tracking = true;
+        g_tracked_from_rinit = true;
 
         if (alloc_ready) {
-            if (inspector_mm_install()) {
+            if (inspector_mm_install(false)) {
                 g_req_alloc_enabled = true;
                 inspector_bridge_sync_request_begin_memory(g_alloc_start_mem, 0, 0);
             } else {
@@ -9832,8 +10765,36 @@ PHP_RSHUTDOWN_FUNCTION(inspector)
 {
     if (!g_req_active) {
         inspector_mm_uninstall();
+        g_session_tracking = false;
+        g_tracked_from_rinit = false;
+        g_worker_managed = false;
+        g_worker_trace_open = false;
+        g_job_had_fatal = false;
+        g_worker_peak_mem = 0;
+        g_worker_start_proc_peak = 0;
         g_req_memory_enabled = false;
         g_req_alloc_enabled = false;
+        inspector_teardown_all_tables(false);
+        return SUCCESS;
+    }
+    const bool was_worker_job = g_worker_managed && g_worker_trace_open;
+    const bool has_uncaught_ex =
+        (EG(exception) != NULL && !inspector_is_exit_exception(EG(exception)));
+    if (was_worker_job && !g_job_had_fatal && !has_uncaught_ex) {
+        /* Normal exit with an un-flushed worker job: discard cleanly per worker lifecycle. */
+        inspector_mm_uninstall();
+        g_req_alloc_enabled = false;
+        inspector_teardown_all_tables(false);
+        inspector_bridge_reset_request(true);
+        g_session_tracking = false;
+        g_tracked_from_rinit = false;
+        g_worker_managed = false;
+        g_worker_trace_open = false;
+        g_job_had_fatal = false;
+        g_worker_peak_mem = 0;
+        g_worker_start_proc_peak = 0;
+        g_req_active = false;
+        g_req_memory_enabled = false;
         return SUCCESS;
     }
     const bool req_mem = g_req_memory_enabled;
@@ -9844,73 +10805,52 @@ PHP_RSHUTDOWN_FUNCTION(inspector)
     inspector_mm_uninstall();
     g_req_alloc_enabled = false;
 
-    if (EG(exception) != NULL && g_seen_exceptions_init &&
-        !inspector_is_exit_exception(EG(exception))) {
+    if (has_uncaught_ex && g_seen_exceptions_init) {
         const zend_ulong wkey = zend_object_to_weakref_key(EG(exception));
         zval *existing = zend_hash_index_find(&g_seen_exceptions, wkey);
         if (existing != NULL && Z_TYPE_P(existing) == IS_LONG && Z_LVAL_P(existing) >= 0) {
             inspector_bridge_mark_error_uncaught((uint32_t)Z_LVAL_P(existing));
         }
     }
-    inspector_clear_seen_exceptions();
-    inspector_clear_redis_conns();
-    inspector_clear_redis_frames();
-    inspector_clear_mysqli_async_pending(true);
-    inspector_clear_pgsql_conns(true);
-    g_fatal_cand_count = 0;
-    g_formatted_exception_idx = -1;
+    inspector_teardown_all_tables(true);
+    g_session_tracking = false;
+    g_tracked_from_rinit = false;
+    g_worker_managed = false;
+    g_worker_trace_open = false;
+    g_job_had_fatal = false;
     g_req_active = false;
     g_req_memory_enabled = false;
-    g_curl_exec_depth = 0;
-    g_curl_exec_fn = NULL;
-    g_curl_multi_exec_depth = 0;
-    g_curl_multi_exec_fn = NULL;
-    g_curl_multi_cb_err_marked = false;
-    g_curl_cb_depth = 0;
-    inspector_clear_mysqli_direct_stack();
-    inspector_clear_mysqli_prep_stack();
-    inspector_clear_mysqli_next_res_stack();
-    inspector_clear_mysqli_reap_stack();
-    inspector_clear_mysqli_stmts();
-    inspector_clear_mysqli_multi_batches();
-    inspector_clear_pgsql_frames();
-    inspector_clear_multi_pending();
-    inspector_clear_multi_handles();
-    inspector_clear_vendor_curl_cbs();
-    inspector_clear_setopt_arr_snaps();
-    inspector_clear_wrapped_setopt_arr_ex();
-    inspector_clear_curl_hdr_state();
-    inspector_clear_seen_curl_handles();
-    char *env_uri = sapi_getenv("REQUEST_URI", sizeof("REQUEST_URI") - 1);
+
+    char *env_uri = NULL;
     char *env_method = NULL;
 
     inspector_request_meta_t meta;
-    if (SG(request_info).request_method != NULL && SG(request_info).request_method[0] != '\0') {
-        meta.method = SG(request_info).request_method;
+    if (was_worker_job) {
+        const size_t cur_mem_u = zend_memory_usage(0);
+        if (cur_mem_u > g_worker_peak_mem) {
+            g_worker_peak_mem = cur_mem_u;
+        }
+        const size_t proc_peak_now = zend_memory_peak_usage(0);
+        if (proc_peak_now > g_worker_start_proc_peak && proc_peak_now > g_worker_peak_mem) {
+            g_worker_peak_mem = proc_peak_now;
+        }
+        meta.method = g_worker_method;
+        meta.uri = g_worker_uri;
+        meta.peak_memory_bytes = (uint64_t)g_worker_peak_mem;
     } else {
-        env_method = sapi_getenv("REQUEST_METHOD", sizeof("REQUEST_METHOD") - 1);
-        meta.method = (env_method != NULL && env_method[0] != '\0') ? env_method : "CLI";
-    }
-
-    if (env_uri != NULL && env_uri[0] != '\0') {
-        meta.uri = env_uri;
-    } else if (SG(request_info).request_uri != NULL && SG(request_info).request_uri[0] != '\0') {
-        meta.uri = SG(request_info).request_uri;
-    } else if (SG(request_info).path_translated != NULL) {
-        meta.uri = SG(request_info).path_translated;
-    } else {
-        meta.uri = "";
+        inspector_fill_sapi_meta(&meta, &env_uri, &env_method);
     }
 
     meta.trace_dir = INSPECTOR_G(trace_dir);
     meta.socket_path = INSPECTOR_G(socket);
-    meta.peak_memory_bytes = (uint64_t)zend_memory_peak_usage(1);
     meta.end_memory_bytes = req_alloc ? end_mem_pre_clear : (req_mem ? (int64_t)zend_memory_usage(0) : 0);
     meta.end_alloc_bytes = end_alloc_bytes;
     meta.end_alloc_count = end_alloc_count;
     meta.socket_timeout_ms = (int)INSPECTOR_G(socket_timeout_ms);
 
     inspector_bridge_request_end(&meta);
+    g_worker_peak_mem = 0;
+    g_worker_start_proc_peak = 0;
 
     if (env_uri != NULL) {
         efree(env_uri);

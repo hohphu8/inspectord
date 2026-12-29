@@ -197,7 +197,11 @@ void Runtime::sync_request_begin_memory(int64_t start_memory_bytes,
     buffer_.update_first_memory_alloc(start_memory_bytes, start_alloc_bytes, start_alloc_count);
 }
 
-void Runtime::on_request_begin(bool enabled, Mode mode, int64_t start_memory_bytes) noexcept {
+void Runtime::on_request_begin(bool enabled,
+                               Mode mode,
+                               int64_t start_memory_bytes,
+                               bool preserve_prepared,
+                               uintptr_t initial_fiber_ctx) noexcept {
     if (!initialized_) {
         return;
     }
@@ -217,7 +221,9 @@ void Runtime::on_request_begin(bool enabled, Mode mode, int64_t start_memory_byt
     buffer_.reset();
     symbols_.reset();
     queries_.clear();
-    prepared_sqls_.clear();
+    if (!preserve_prepared) {
+        prepared_sqls_.clear();
+    }
     pending_prepares_.clear();
     pending_queries_.clear();
     http_requests_.clear();
@@ -231,13 +237,14 @@ void Runtime::on_request_begin(bool enabled, Mode mode, int64_t start_memory_byt
     throw_seq_ = 0;
     redis_commands_.clear();
     pending_redis_.clear();
+    pre_begin_frames_.clear();
     dropped_queries_ = 0;
     dropped_http_ = 0;
     dropped_errors_ = 0;
     dropped_redis_ = 0;
     if (!fiber_stacks_.empty()) {
         fiber_stacks_.resize(1);
-        fiber_stacks_[0].ctx = 0;
+        fiber_stacks_[0].ctx = initial_fiber_ctx;
         fiber_stacks_[0].fiber_id = 0;
         fiber_stacks_[0].frames.clear();
     }
@@ -254,6 +261,8 @@ void Runtime::on_request_begin(bool enabled, Mode mode, int64_t start_memory_byt
     head_decision_.should_record = enabled;
     head_decision_.force_emit = enabled;
     last_trigger_reasons_ = 0;
+    last_request_selected_ = false;
+    last_request_emitted_ = false;
     request_active_ = enabled;
     trace_incomplete_ = false;
     request_start_ns_ = 0;
@@ -293,7 +302,9 @@ bool Runtime::on_request_begin_triggered(bool enabled,
                                          std::string_view cookie_value,
                                          bool distributed_tracing,
                                          std::string_view incoming_traceparent,
-                                         std::string_view service_name) noexcept {
+                                         std::string_view service_name,
+                                         bool preserve_prepared,
+                                         uintptr_t initial_fiber_ctx) noexcept {
     if (!initialized_) {
         return false;
     }
@@ -311,7 +322,7 @@ bool Runtime::on_request_begin_triggered(bool enabled,
     }
 
     if (!enabled) {
-        on_request_begin(false, mode, start_memory_bytes);
+        on_request_begin(false, mode, start_memory_bytes, preserve_prepared, initial_fiber_ctx);
         trigger_cfg_ = cfg;
         trigger_policy_active_ = true;
         head_decision_ = HeadTriggerDecision{};
@@ -329,7 +340,8 @@ bool Runtime::on_request_begin_triggered(bool enabled,
 
     const HeadTriggerDecision decision = evaluate_head_trigger(
         cfg, uri, header_value, query_value, cookie_value, next_random_u64(), tp_sampled);
-    on_request_begin(decision.should_record, mode, start_memory_bytes);
+    on_request_begin(
+        decision.should_record, mode, start_memory_bytes, preserve_prepared, initial_fiber_ctx);
     trigger_cfg_ = cfg;
     head_decision_ = decision;
     trigger_policy_active_ = true;
@@ -402,7 +414,213 @@ bool Runtime::trigger_manual() noexcept {
     return true;
 }
 
+void Runtime::set_pre_begin_frames(std::span<const uintptr_t> frames) noexcept {
+    pre_begin_frames_.clear();
+    if (!request_active_ || frames.empty()) {
+        return;
+    }
+    try {
+        const size_t n = std::min<size_t>(frames.size(), 65536);
+        pre_begin_frames_.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            if (frames[i] != 0) {
+                pre_begin_frames_.push_back(frames[i]);
+            }
+        }
+    } catch (...) {
+        pre_begin_frames_.clear();
+    }
+}
+
+void Runtime::close_ancestor_frames(std::span<const uintptr_t> ancestors,
+                                    int64_t memory_bytes,
+                                    uint64_t alloc_bytes,
+                                    uint64_t alloc_count) noexcept {
+    if (!is_func_tracing_active() || fiber_stacks_.empty() || ancestors.empty()) {
+        return;
+    }
+    auto& frames = fiber_stacks_[active_fiber_index_].frames;
+    while (!frames.empty()) {
+        const uintptr_t top_ptr = frames.back().frame_ptr;
+        bool is_ancestor = false;
+        for (uintptr_t a : ancestors) {
+            if (a != 0 && a == top_ptr) {
+                is_ancestor = true;
+                break;
+            }
+        }
+        if (!is_ancestor) {
+            break;
+        }
+        on_func_end(top_ptr, 0, memory_bytes, alloc_bytes, alloc_count);
+    }
+}
+
+void Runtime::close_fiber_ancestor_frames(uintptr_t fiber_ctx,
+                                          std::span<const uintptr_t> ancestors,
+                                          int64_t memory_bytes,
+                                          uint64_t alloc_bytes,
+                                          uint64_t alloc_count) noexcept {
+    if (!is_func_tracing_active() || fiber_stacks_.empty() || ancestors.empty()) {
+        return;
+    }
+    size_t target_idx = fiber_stacks_.size();
+    for (size_t i = 0; i < fiber_stacks_.size(); ++i) {
+        if (fiber_stacks_[i].ctx == fiber_ctx) {
+            target_idx = i;
+            break;
+        }
+    }
+    if (target_idx >= fiber_stacks_.size() || fiber_stacks_[target_idx].frames.empty()) {
+        return;
+    }
+    auto& frames = fiber_stacks_[target_idx].frames;
+    const size_t orig_idx = active_fiber_index_;
+    bool switched = false;
+    while (!frames.empty()) {
+        const uintptr_t top_ptr = frames.back().frame_ptr;
+        bool is_ancestor = false;
+        for (uintptr_t a : ancestors) {
+            if (a != 0 && a == top_ptr) {
+                is_ancestor = true;
+                break;
+            }
+        }
+        if (!is_ancestor) {
+            break;
+        }
+        if (!switched && target_idx != orig_idx) {
+            // Switch event so Analyzer attributes the FuncEnd to the caller Fiber's stack.
+            const uint64_t now = monotonic_now_ns();
+            const uint64_t elapsed = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
+            const uint16_t clamped_depth = static_cast<uint16_t>(
+                std::min<size_t>(frames.size(), std::numeric_limits<uint16_t>::max()));
+            const Event sw_ev{
+                .timestamp_ns = elapsed,
+                .symbol_id = fiber_stacks_[target_idx].fiber_id,
+                .depth = clamped_depth,
+                .type = EventType::FiberSwitch,
+                .flags = static_cast<uint8_t>(EventFlags::None),
+            };
+            if (alloc_enabled_) {
+                buffer_.push_with_memory_alloc(sw_ev, memory_bytes, alloc_bytes, alloc_count);
+            } else if (memory_enabled_) {
+                buffer_.push_with_memory(sw_ev, memory_bytes);
+            } else {
+                buffer_.push(sw_ev);
+            }
+            active_fiber_index_ = target_idx;
+            switched = true;
+        }
+        on_func_end(top_ptr, 0, memory_bytes, alloc_bytes, alloc_count);
+    }
+    active_fiber_index_ = orig_idx;
+}
+
+void Runtime::reset_active_request(bool preserve_prepared) noexcept {
+    if (!initialized_) {
+        return;
+    }
+    buffer_.reset();
+    symbols_.reset();
+    queries_.clear();
+    if (!preserve_prepared) {
+        prepared_sqls_.clear();
+    }
+    pending_prepares_.clear();
+    pending_queries_.clear();
+    http_requests_.clear();
+    pending_http_.clear();
+    pending_multi_http_.clear();
+    seen_curl_handles_.clear();
+    errors_.clear();
+    exc_meta_.clear();
+    dropped_exc_meta_.clear();
+    throw_seq_ = 0;
+    redis_commands_.clear();
+    pending_redis_.clear();
+    pre_begin_frames_.clear();
+    dropped_queries_ = 0;
+    dropped_http_ = 0;
+    dropped_errors_ = 0;
+    dropped_redis_ = 0;
+    if (!fiber_stacks_.empty()) {
+        fiber_stacks_.resize(1);
+        fiber_stacks_[0].ctx = 0;
+        fiber_stacks_[0].fiber_id = 0;
+        fiber_stacks_[0].frames.clear();
+    }
+    active_fiber_index_ = 0;
+    next_fiber_id_ = 1;
+    manual_triggered_ = false;
+    has_active_error_ = false;
+    trace_context_ = TraceContext{};
+    head_decision_ = HeadTriggerDecision{};
+    last_trigger_reasons_ = 0;
+    last_request_selected_ = false;
+    last_request_emitted_ = false;
+    request_active_ = false;
+    trace_incomplete_ = false;
+    request_start_ns_ = 0;
+    wall_start_ns_ = 0;
+}
+
+void Runtime::clear_completed_trace_data() noexcept {
+    if (!initialized_ || request_active_) {
+        return;
+    }
+    buffer_.reset();
+    symbols_.reset();
+    queries_.clear();
+    pending_prepares_.clear();
+    pending_queries_.clear();
+    http_requests_.clear();
+    pending_http_.clear();
+    pending_multi_http_.clear();
+    seen_curl_handles_.clear();
+    errors_.clear();
+    exc_meta_.clear();
+    dropped_exc_meta_.clear();
+    throw_seq_ = 0;
+    redis_commands_.clear();
+    pending_redis_.clear();
+    pre_begin_frames_.clear();
+    dropped_queries_ = 0;
+    dropped_http_ = 0;
+    dropped_errors_ = 0;
+    dropped_redis_ = 0;
+    if (!fiber_stacks_.empty()) {
+        fiber_stacks_.resize(1);
+        fiber_stacks_[0].ctx = 0;
+        fiber_stacks_[0].fiber_id = 0;
+        fiber_stacks_[0].frames.clear();
+    }
+    active_fiber_index_ = 0;
+    next_fiber_id_ = 1;
+    manual_triggered_ = false;
+    has_active_error_ = false;
+    trace_context_ = TraceContext{};
+    head_decision_ = HeadTriggerDecision{};
+    last_trigger_reasons_ = 0;
+}
+
+bool Runtime::consume_pre_begin_frame(uintptr_t frame_ptr) noexcept {
+    if (frame_ptr == 0 || pre_begin_frames_.empty()) {
+        return false;
+    }
+    for (size_t i = 0; i < pre_begin_frames_.size(); ++i) {
+        if (pre_begin_frames_[i] == frame_ptr) {
+            pre_begin_frames_[i] = pre_begin_frames_.back();
+            pre_begin_frames_.pop_back();
+            return true;
+        }
+    }
+    return false;
+}
+
 void Runtime::on_request_end(const RequestMeta& meta) noexcept {
+    last_request_selected_ = false;
+    last_request_emitted_ = false;
     if (!initialized_ || !request_active_) {
         return;
     }
@@ -473,16 +691,28 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
         last_trigger_reasons_ = trigger_flags;
         if (!tail.should_emit) {
             ++suppressed_count_;
+            if (!fiber_stacks_.empty()) {
+                fiber_stacks_.resize(1);
+                fiber_stacks_[0].frames.clear();
+            }
+            exc_meta_.clear();
+            dropped_exc_meta_.clear();
+            throw_seq_ = 0;
+            pending_redis_.clear();
+            pre_begin_frames_.clear();
+            active_fiber_index_ = 0;
             request_active_ = false;
             return;
         }
     } else {
         last_trigger_reasons_ = trigger_flags;
     }
+    last_request_selected_ = true;
 
     const bool truncated = buffer_.truncated();
     const bool has_file_sink = !meta.trace_dir.empty();
     const bool has_socket_sink = !meta.socket_path.empty();
+    bool sink_emitted = false;
 
     if (has_file_sink || has_socket_sink) {
         std::string sanitized_uri;
@@ -568,6 +798,7 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
                                      emit_tc,
                                      alloc_view)) {
                     last_trace_path_ = std::move(path);
+                    sink_emitted = true;
                 }
             } catch (...) {
                 last_trace_path_.clear();
@@ -591,11 +822,13 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
                                        emit_tc,
                                        alloc_view)) {
                 ++socket_sent_count_;
+                sink_emitted = true;
             } else {
                 ++socket_failed_count_;
             }
         }
     }
+    last_request_emitted_ = sink_emitted;
 
     if (!fiber_stacks_.empty()) {
         fiber_stacks_.resize(1);
@@ -605,6 +838,7 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
     dropped_exc_meta_.clear();
     throw_seq_ = 0;
     pending_redis_.clear();
+    pre_begin_frames_.clear();
     active_fiber_index_ = 0;
     request_active_ = false;
 }
@@ -1740,12 +1974,18 @@ void Runtime::on_func_end(uintptr_t frame_ptr,
 
     auto& frames = fiber_stacks_[active_fiber_index_].frames;
     if (frames.empty()) {
+        if (consume_pre_begin_frame(frame_ptr)) {
+            return;
+        }
         mark_incomplete();
         return;
     }
 
     const Frame frame = frames.back();
     if (frame_ptr != 0 && frame.frame_ptr != 0 && frame.frame_ptr != frame_ptr) {
+        if (consume_pre_begin_frame(frame_ptr)) {
+            return;
+        }
         mark_incomplete();
         return;
     }

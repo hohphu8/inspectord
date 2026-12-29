@@ -118,7 +118,11 @@ public:
     void sync_request_begin_memory(int64_t start_memory_bytes,
                                    uint64_t start_alloc_bytes = 0,
                                    uint64_t start_alloc_count = 0) noexcept;
-    void on_request_begin(bool enabled, Mode mode, int64_t start_memory_bytes = 0) noexcept;
+    void on_request_begin(bool enabled,
+                          Mode mode,
+                          int64_t start_memory_bytes = 0,
+                          bool preserve_prepared = false,
+                          uintptr_t initial_fiber_ctx = 0) noexcept;
     bool on_request_begin_triggered(bool enabled,
                                     Mode mode,
                                     int64_t start_memory_bytes,
@@ -129,9 +133,25 @@ public:
                                     std::string_view cookie_value,
                                     bool distributed_tracing = true,
                                     std::string_view incoming_traceparent = {},
-                                    std::string_view service_name = {}) noexcept;
+                                    std::string_view service_name = {},
+                                    bool preserve_prepared = false,
+                                    uintptr_t initial_fiber_ctx = 0) noexcept;
+    void set_pre_begin_frames(std::span<const uintptr_t> frames) noexcept;
+    void close_ancestor_frames(std::span<const uintptr_t> ancestors,
+                               int64_t memory_bytes = 0,
+                               uint64_t alloc_bytes = 0,
+                               uint64_t alloc_count = 0) noexcept;
+    void close_fiber_ancestor_frames(uintptr_t fiber_ctx,
+                                     std::span<const uintptr_t> ancestors,
+                                     int64_t memory_bytes = 0,
+                                     uint64_t alloc_bytes = 0,
+                                     uint64_t alloc_count = 0) noexcept;
     bool trigger_manual() noexcept;
     void on_request_end(const RequestMeta& meta = {}) noexcept;
+    void reset_active_request(bool preserve_prepared = true) noexcept;
+    void clear_completed_trace_data() noexcept;
+    [[nodiscard]] bool last_request_selected() const noexcept { return last_request_selected_; }
+    [[nodiscard]] bool last_request_emitted() const noexcept { return last_request_emitted_; }
 
     [[nodiscard]] const TraceContext& trace_context() const noexcept { return trace_context_; }
     [[nodiscard]] std::string current_traceparent() const;
@@ -372,6 +392,7 @@ private:
     };
 
     FiberStack* find_or_create_fiber(uintptr_t ctx) noexcept;
+    bool consume_pre_begin_frame(uintptr_t frame_ptr) noexcept;
     void record_exception_meta(int64_t error_idx,
                                std::string_view type_name,
                                std::string_view raw_message,
@@ -394,6 +415,7 @@ private:
     EventBuffer buffer_;
     SymbolTable symbols_;
     std::vector<FiberStack> fiber_stacks_;
+    std::vector<uintptr_t> pre_begin_frames_;
     std::vector<QueryRecord> queries_;
     std::unordered_map<uint32_t, std::string> prepared_sqls_;
     std::vector<PendingPrepare> pending_prepares_;
@@ -439,6 +461,8 @@ private:
     bool alloc_enabled_ = false;
     bool request_active_ = false;
     bool trace_incomplete_ = false;
+    bool last_request_selected_ = false;
+    bool last_request_emitted_ = false;
 };
 
 }  // namespace inspector

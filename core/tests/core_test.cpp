@@ -6700,6 +6700,306 @@ void test_pgsql_and_async_sql_ck29_1() {
     CHECK(otlp.find("\"inspector.db.async\",\"value\":{\"boolValue\":true}") != std::string::npos);
 }
 
+void test_worker_mode_lifecycle_ck29_2() {
+    using namespace inspector;
+    Runtime rt;
+    CHECK(rt.init(1024, true, true));
+
+    // Job 1: prepare PDO statement, run helper-wrapped begin/flush, verify balanced & isolated.
+    TriggerConfig always_cfg{};
+    always_cfg.mode = TriggerMode::Always;
+    CHECK(rt.on_request_begin_triggered(true,
+                                        Mode::AlwaysOn,
+                                        1'000'000,
+                                        always_cfg,
+                                        "App\\Jobs\\SendEmail",
+                                        "",
+                                        "",
+                                        "",
+                                        true,
+                                        "",
+                                        "worker-svc",
+                                        true,
+                                        0));
+    const std::string tp1 = rt.current_traceparent();
+    CHECK(!tp1.empty());
+
+    // Simulate pre-begin wrapper frame returning after inspector_begin()
+    const uintptr_t pre_frames[2] = {0xAA01, 0xAA00};
+    rt.set_pre_begin_frames(pre_frames);
+    rt.on_func_end(0xAA01, 0, 1'000'000, 0, 0);  // must be ignored cleanly (not incomplete!)
+    CHECK(!rt.is_incomplete());
+
+    const uint32_t sym_job = rt.intern_symbol(0xB001, "App\\Jobs\\SendEmail", "handle", "/app/Job.php", 10, 0);
+    const uint32_t sym_end = rt.intern_symbol(0xB002, "", "finishTrace", "/app/Worker.php", 40, 0);
+    rt.on_func_begin(0xBB01, sym_job, 0, 1'000'000, 0, 0);
+    rt.on_pdo_prepare_begin(0xC001, "SELECT * FROM jobs WHERE id = ?", 0, false);
+    rt.on_pdo_prepare_end(0xC001, 77, false);
+    rt.on_pdo_query_begin(0xC002, QueryOp::Execute, "", 77, "/app/Job.php", 15, "handle", 0, false);
+    (void)rt.on_pdo_query_end(0xC002, false);
+    (void)rt.on_error(ErrorKind::Exception,
+                      ErrorSeverity::Error,
+                      0,
+                      0,
+                      "RuntimeException",
+                      "job1 error",
+                      "/app/Job.php",
+                      20,
+                      "/app/Job.php",
+                      20,
+                      "handle",
+                      "");
+    rt.on_func_end(0xBB01, 0, 1'100'000, 4096, 10);
+
+    // Simulate flush called from helper wrapper finishTrace (frame 0xBB02 still open on stack)
+    rt.on_func_begin(0xBB02, sym_end, 0, 1'100'000, 4096, 10);
+    const uintptr_t anc_frames[2] = {0xBB02, 0xAA00};
+    rt.close_ancestor_frames(anc_frames, 1'100'000, 4096, 10);
+
+    RequestMeta meta1{};
+    char dir_tmpl[] = "/tmp/inspector_ck292_core_XXXXXX";
+    char *dir_ptr = ::mkdtemp(dir_tmpl);
+    CHECK(dir_ptr != nullptr);
+    const std::string dir(dir_ptr);
+
+    meta1.method = "queue";
+    meta1.uri = "App\\Jobs\\SendEmail";
+    meta1.trace_dir = dir;
+    meta1.peak_memory_bytes = 2'000'000;
+    meta1.end_memory_bytes = 1'100'000;
+    meta1.end_alloc_bytes = 4096;
+    meta1.end_alloc_count = 10;
+    rt.on_request_end(meta1);
+    CHECK(rt.last_request_selected());
+    CHECK(rt.last_request_emitted());
+    CHECK(!rt.last_trace_path().empty());
+    ::unlink(rt.last_trace_path().c_str());
+    CHECK(!rt.is_incomplete());
+    CHECK(rt.queries().size() == 1);
+    CHECK(rt.errors().size() == 1);
+
+    // Analyze job 1 trace to verify 100% balance
+    TraceHeader hdr1{};
+    hdr1.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+    hdr1.duration_ns = rt.stats().last_request_duration_ns;
+    std::vector<uint8_t> raw1;
+    CHECK(serialize_trace(hdr1,
+                          "queue",
+                          "App\\Jobs\\SendEmail",
+                          rt.symbols(),
+                          rt.buffer().view(),
+                          raw1,
+                          rt.queries(),
+                          rt.http_requests(),
+                          rt.buffer().memory_view(),
+                          rt.errors(),
+                          rt.redis_commands(),
+                          0,
+                          &rt.trace_context(),
+                          rt.buffer().alloc_view()));
+    TraceData dec1;
+    CHECK(deserialize_trace(raw1, dec1));
+    const AnalysisResult an1 = analyze_trace(dec1);
+    CHECK(an1.balanced);
+    CHECK(!an1.incomplete);
+    CHECK(an1.unclosed_frames == 0);
+    CHECK(an1.mismatched_ends == 0);
+
+    // Finding C: clear_completed_trace_data() also clears trace_context & trigger metadata
+    rt.clear_completed_trace_data();
+    CHECK(rt.queries().empty());
+    CHECK(rt.errors().empty());
+    CHECK(rt.buffer().size() == 0);
+    CHECK(rt.current_traceparent().empty());
+    CHECK(rt.stats().trigger_reasons == 0);
+    CHECK(!rt.stats().head_triggered);
+
+    // Job 2: distinct trace_id, zero leftover errors/queries, reused PDO prepared stmt #77 still resolves!
+    CHECK(rt.on_request_begin_triggered(true,
+                                        Mode::AlwaysOn,
+                                        1'000'000,
+                                        always_cfg,
+                                        "App\\Jobs\\ProcessOrder",
+                                        "",
+                                        "",
+                                        "",
+                                        true,
+                                        "",
+                                        "worker-svc",
+                                        true,
+                                        0));
+    const std::string tp2 = rt.current_traceparent();
+    CHECK(!tp2.empty());
+    CHECK(tp2 != tp1);
+    CHECK(rt.queries().empty());
+    CHECK(rt.errors().empty());
+
+    rt.on_pdo_query_begin(0xC003, QueryOp::Execute, "", 77, "/app/Order.php", 12, "run", 0, false);
+    (void)rt.on_pdo_query_end(0xC003, false);
+    CHECK(rt.queries().size() == 1);
+    CHECK(rt.queries()[0].sql == "SELECT * FROM jobs WHERE id = ?");
+
+    // Reset job 2 instead of flushing -> must NOT emit and must preserve prepared stmt #77
+    rt.reset_active_request(true);
+    CHECK(!rt.is_request_active());
+    CHECK(!rt.last_request_emitted());
+    CHECK(rt.queries().empty());
+
+    // Job 3 & 4: conditional tail trigger (on_error=true) — clean job suppressed, error job emitted
+    TriggerConfig cond_cfg{};
+    cond_cfg.mode = TriggerMode::Conditional;
+    cond_cfg.on_error = true;
+    CHECK(rt.on_request_begin_triggered(true,
+                                        Mode::AlwaysOn,
+                                        1'000'000,
+                                        cond_cfg,
+                                        "App\\Jobs\\FastClean",
+                                        "",
+                                        "",
+                                        "",
+                                        true,
+                                        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                                        "worker-svc",
+                                        true,
+                                        0));
+    CHECK(format_trace_id(rt.trace_context().trace_id_hi, rt.trace_context().trace_id_lo) ==
+          "4bf92f3577b34da6a3ce929d0e0e4736");
+    RequestMeta meta3{};
+    meta3.method = "queue";
+    meta3.uri = "App\\Jobs\\FastClean";
+    meta3.trace_dir = dir;
+    rt.on_request_end(meta3);
+    CHECK(!rt.last_request_selected());
+    CHECK(!rt.last_request_emitted());
+
+    CHECK(rt.on_request_begin_triggered(true,
+                                        Mode::AlwaysOn,
+                                        1'000'000,
+                                        cond_cfg,
+                                        "App\\Jobs\\FailingJob",
+                                        "",
+                                        "",
+                                        "",
+                                        true,
+                                        "",
+                                        "worker-svc",
+                                        true,
+                                        0));
+    (void)rt.on_error(ErrorKind::Exception,
+                      ErrorSeverity::Error,
+                      0,
+                      0,
+                      "LogicException",
+                      "boom",
+                      "/app/Fail.php",
+                      9,
+                      "/app/Fail.php",
+                      9,
+                      "fail",
+                      "");
+    RequestMeta meta4{};
+    meta4.method = "queue";
+    meta4.uri = "App\\Jobs\\FailingJob";
+    meta4.trace_dir = dir;
+    rt.on_request_end(meta4);
+    CHECK(rt.last_request_selected());
+    CHECK(rt.last_request_emitted());
+    CHECK(!rt.last_trace_path().empty());
+    ::unlink(rt.last_trace_path().c_str());
+
+    // Finding D: no configured sink or nonexistent trace_dir -> selected=true, emitted=false
+    CHECK(rt.on_request_begin_triggered(true,
+                                        Mode::AlwaysOn,
+                                        0,
+                                        always_cfg,
+                                        "App\\Jobs\\NoSink",
+                                        "",
+                                        "",
+                                        "",
+                                        false,
+                                        "",
+                                        "",
+                                        true,
+                                        0));
+    RequestMeta meta_nosink{};
+    meta_nosink.method = "queue";
+    meta_nosink.uri = "App\\Jobs\\NoSink";
+    rt.on_request_end(meta_nosink);
+    CHECK(rt.last_request_selected());
+    CHECK(!rt.last_request_emitted());
+
+    CHECK(rt.on_request_begin_triggered(true,
+                                        Mode::AlwaysOn,
+                                        0,
+                                        always_cfg,
+                                        "App\\Jobs\\BadDir",
+                                        "",
+                                        "",
+                                        "",
+                                        false,
+                                        "",
+                                        "",
+                                        true,
+                                        0));
+    RequestMeta meta_baddir{};
+    meta_baddir.method = "queue";
+    meta_baddir.uri = "App\\Jobs\\BadDir";
+    meta_baddir.trace_dir = "/nonexistent/inspector_ck292_missing_dir";
+    rt.on_request_end(meta_baddir);
+    CHECK(rt.last_request_selected());
+    CHECK(!rt.last_request_emitted());
+
+    // Finding E: >128 pre_begin_frames AND close_fiber_ancestor_frames() for caller fiber
+    CHECK(rt.on_request_begin_triggered(true,
+                                        Mode::Deep,
+                                        0,
+                                        always_cfg,
+                                        "App\\Jobs\\DeepFiber",
+                                        "",
+                                        "",
+                                        "",
+                                        false,
+                                        "",
+                                        "",
+                                        true,
+                                        0xF002));
+    std::vector<uintptr_t> deep_pre;
+    deep_pre.reserve(200);
+    for (uintptr_t i = 0; i < 200; ++i) {
+        deep_pre.push_back(0xE0000 + i);
+    }
+    rt.set_pre_begin_frames(deep_pre);
+    // Returning from pre-begin frame #199 (beyond old 128 cap) must NOT mark incomplete
+    rt.on_func_end(0xE0000 + 199, 0);
+    CHECK(!rt.is_incomplete());
+
+    // Switch to caller fiber 0xF001, open Fiber::resume frame 0xD001, switch back to 0xF002
+    rt.on_fiber_switch(0xF002, 0xF001);
+    const uint32_t sym_resume = rt.intern_symbol(0x5555, "Fiber", "resume", "", 0, 0);
+    rt.on_func_begin(0xD001, sym_resume, 0);
+    rt.on_fiber_switch(0xF001, 0xF002);
+    const uintptr_t caller_anc[1] = {0xD001};
+    rt.close_fiber_ancestor_frames(0xF001, caller_anc, 0, 0, 0);
+
+    RequestMeta meta_fib{};
+    meta_fib.method = "queue";
+    meta_fib.uri = "App\\Jobs\\DeepFiber";
+    meta_fib.trace_dir = dir;
+    rt.on_request_end(meta_fib);
+    CHECK(rt.last_request_emitted());
+    TraceData dec_fib;
+    CHECK(read_trace_file(rt.last_trace_path(), dec_fib));
+    const AnalysisResult an_fib = analyze_trace(dec_fib);
+    CHECK(an_fib.balanced);
+    CHECK(!an_fib.incomplete);
+    CHECK(an_fib.unclosed_frames == 0);
+    CHECK(an_fib.mismatched_ends == 0);
+    ::unlink(rt.last_trace_path().c_str());
+
+    ::rmdir(dir.c_str());
+    rt.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -6735,6 +7035,7 @@ int main() {
     test_alloc_v9_codec_analyzer_diagnosis_compare_and_assertions();
     test_otel_exporter_ck28_1();
     test_pgsql_and_async_sql_ck29_1();
+    test_worker_mode_lifecycle_ck29_2();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }

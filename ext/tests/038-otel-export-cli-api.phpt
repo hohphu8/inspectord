@@ -34,9 +34,10 @@ function gatewayWork(): void {
         $pdo->query("SELECT * FROM items WHERE secret = 'sensitive-literal-value'")->fetchAll();
     }
     try {
-        throw new RuntimeException('caught-otel-event');
+        throw new RuntimeException('caught-otel-event email=alice@canary.test password=canary_secret_99');
     } catch (Throwable $e) {
     }
+    @trigger_error('warn token=canary_warn_88', E_USER_WARNING);
     usleep(3000);
 }
 gatewayWork();
@@ -124,6 +125,18 @@ try {
         str_contains($rawSQL, 'sensitive-literal-value') && str_contains($rawSQL, 'demo_string') &&
         !str_contains($otelStd, 'demo_string') && !str_contains($otelStd, 'sensitive-literal-value') ? 'yes' : 'no') . "\n";
 
+    // Privacy canary: exception.message, stacktrace, and PHP warning secrets omitted by default
+    [$rawErrRc, $rawErrJson] = $runCmd([$cli, $gwTraceFile, '--otel', '-', '--otel-min-span', '0', '--otel-raw-errors']);
+    echo 'cli_err_redacted=' . ($rawErrRc === 0 &&
+        !str_contains($otelStd, 'exception.message') &&
+        !str_contains($otelStd, 'exception.stacktrace') &&
+        !str_contains($otelStd, 'alice@canary.test') &&
+        !str_contains($otelStd, 'canary_secret_99') &&
+        !str_contains($otelStd, 'canary_warn_88') &&
+        str_contains($rawErrJson, 'alice@canary.test') &&
+        str_contains($rawErrJson, 'canary_secret_99') &&
+        str_contains($rawErrJson, 'canary_warn_88') ? 'yes' : 'no') . "\n";
+
     // 3. CLI --otel <file> --otel-no-php-spans --otel-service custom-gw
     $outFile = $tmp . '/out-otlp.json';
     [$rcOtelFile, $outMsg] = $runCmd([$cli, $gwTraceFile, '--otel', $outFile, '--otel-no-php-spans', '--otel-service', 'custom-gw']);
@@ -192,10 +205,18 @@ try {
     $gwId = $list[count($list) - 1]['id'] ?? 0;
     $traceIdHex = substr($liveTp, 3, 32);
 
-    // Single trace /api/traces/{id}/otlp
+    // Single trace /api/traces/{id}/otlp (default omits error secrets; raw_errors=1 opts in)
     $singleJson = (string)file_get_contents("http://127.0.0.1:$port/api/traces/$gwId/otlp?min_span_us=0");
     $singleDoc = json_decode($singleJson, true, 512, JSON_THROW_ON_ERROR);
+    $singleRawErr = (string)file_get_contents("http://127.0.0.1:$port/api/traces/$gwId/otlp?min_span_us=0&raw_errors=1");
     echo 'api_single_ok=' . (count($singleDoc['resourceSpans'] ?? []) === 1 ? 'yes' : 'no') . "\n";
+    echo 'api_err_redacted=' . (
+        !str_contains($singleJson, 'alice@canary.test') &&
+        !str_contains($singleJson, 'canary_secret_99') &&
+        !str_contains($singleJson, 'canary_warn_88') &&
+        str_contains($singleRawErr, 'alice@canary.test') &&
+        str_contains($singleRawErr, 'canary_secret_99') &&
+        str_contains($singleRawErr, 'canary_warn_88') ? 'yes' : 'no') . "\n";
 
     // Distributed multi-service /api/distributed/{trace_id}/otlp
     $distJson = (string)file_get_contents("http://127.0.0.1:$port/api/distributed/$traceIdHex/otlp?min_span_us=0");
@@ -246,8 +267,10 @@ gw_captured=yes
 cli_stdout_rc=0 service=gateway
 cli_spans_ok=yes
 cli_sql_redacted=yes
+cli_err_redacted=yes
 cli_file_rc=0 msg_ok=yes svc=custom-gw no_php=yes
 live_runs_ok=yes
 ingested=2
 api_single_ok=yes
+api_err_redacted=yes
 api_dist_svcs=billing,gateway trace_match=yes

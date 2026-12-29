@@ -38,7 +38,7 @@ void print_usage(const char* prog) {
         "          [--otlp-endpoint <http://host:port/v1/traces>] [--otlp-header <Key=Value>]...\n"
         "          [--otlp-service <name>] [--otlp-timeout <dur>] [--otlp-batch-size <N>]\n"
         "          [--otlp-flush-interval <dur>] [--otlp-queue-size <N>] [--otlp-no-php-spans]\n"
-        "          [--otlp-min-span <dur>] [--otlp-max-php-spans <N>] [--otlp-raw-sql]\n"
+        "          [--otlp-min-span <dur>] [--otlp-max-php-spans <N>] [--otlp-raw-sql] [--otlp-raw-errors]\n"
         "          [--quiet] [--list [limit]] [--version]\n"
         "\n"
         "Security & socket options:\n"
@@ -63,7 +63,8 @@ void print_usage(const char* prog) {
         "  --otlp-no-php-spans          Export only root request + SQL/HTTP/Redis + error events\n"
         "  --otlp-min-span <dur>        Minimum PHP span duration to export (default: 100us)\n"
         "  --otlp-max-php-spans <N>     Max PHP spans per trace (default: 500, 0 = unlimited)\n"
-        "  --otlp-raw-sql               Emit raw SQL in db.query.text instead of privacy redaction\n",
+        "  --otlp-raw-sql               Emit raw SQL in db.query.text instead of privacy redaction\n"
+        "  --otlp-raw-errors            Emit raw exception.message & stacktrace (omitted by default)\n",
         prog);
 }
 
@@ -566,6 +567,8 @@ int main(int argc, char** argv) {
             otlp_config.export_options.max_php_spans = static_cast<uint32_t>(n);
         } else if (arg == "--otlp-raw-sql") {
             otlp_config.export_options.include_raw_sql = true;
+        } else if (arg == "--otlp-raw-errors") {
+            otlp_config.export_options.include_raw_errors = true;
         } else if (arg == "--quiet") {
             quiet = true;
         } else if (arg == "--list") {

@@ -34,6 +34,11 @@ struct OtelExportOptions {
     // Set true to emit raw captured SQL instead.
     bool include_raw_sql = false;
 
+    // Privacy default: omit exception.message, exception.stacktrace, and root status error
+    // details so PII, tokens, or Laravel QueryException SQL bindings never leak to collectors.
+    // Set true to emit raw error messages and stack traces.
+    bool include_raw_errors = false;
+
     // Optional extra resource attributes (e.g. deployment.environment=staging).
     std::vector<std::pair<std::string, std::string>> resource_attributes;
 };

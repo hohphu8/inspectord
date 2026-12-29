@@ -1464,7 +1464,7 @@ void print_redis(const inspector::TraceData& data, const inspector::AnalysisResu
 void print_usage(FILE* stream, const char* prog) {
     std::fprintf(
         stream,
-        "Usage: %s <trace.itrace|trace_dir> [--summary] [--tree] [--hotspots] [--sort-mem] [--sort-alloc] [--queries] [--http] [--errors] [--redis] [--insights] [--json] [--events] [--chrome-trace <out.json>] [--otel <out.json|->] [--otel-service <name>] [--otel-no-php-spans] [--otel-min-span <dur>] [--otel-max-php-spans <N>] [--otel-raw-sql] [--compare <target.itrace|target_dir>] [--assert <expr>]... [--config <budgets.yml>] [--warmup <N>] [--route <pattern>] [--format text|json|markdown] [--allow-inconclusive] [--allow-endpoint-mismatch]\n",
+        "Usage: %s <trace.itrace|trace_dir> [--summary] [--tree] [--hotspots] [--sort-mem] [--sort-alloc] [--queries] [--http] [--errors] [--redis] [--insights] [--json] [--events] [--chrome-trace <out.json>] [--otel <out.json|->] [--otel-service <name>] [--otel-no-php-spans] [--otel-min-span <dur>] [--otel-max-php-spans <N>] [--otel-raw-sql] [--otel-raw-errors] [--compare <target.itrace|target_dir>] [--assert <expr>]... [--config <budgets.yml>] [--warmup <N>] [--route <pattern>] [--format text|json|markdown] [--allow-inconclusive] [--allow-endpoint-mismatch]\n",
         prog);
 }
 
@@ -1475,10 +1475,11 @@ bool is_known_option(std::string_view arg) noexcept {
            arg == "--insights" || arg == "--json" || arg == "--events" || arg == "--chrome-trace" ||
            arg == "--otel" || arg == "--otel-service" || arg == "--otel-no-php-spans" ||
            arg == "--otel-min-span" || arg == "--otel-max-php-spans" || arg == "--otel-raw-sql" ||
+           arg == "--otel-raw-errors" ||
            arg == "--compare" || arg == "--assert" || arg == "--config" || arg == "--budgets" ||
            arg == "--warmup" || arg == "--route" || arg == "--format" ||
            arg == "--allow-inconclusive" || arg == "--allow-endpoint-mismatch" ||
-           arg == "--help" || arg == "-h";
+           arg == "--help" || arg == "-h" || arg == "--version" || arg == "-V";
 }
 
 bool parse_duration_ns_opt(std::string_view s, uint64_t& out) noexcept {
@@ -1707,6 +1708,9 @@ int main(int argc, char** argv) {
             ++i;
         } else if (arg == "--otel-raw-sql") {
             otel_opts.include_raw_sql = true;
+            has_otel_tuning = true;
+        } else if (arg == "--otel-raw-errors") {
+            otel_opts.include_raw_errors = true;
             has_otel_tuning = true;
         } else if (arg == "--compare") {
             if (compare_path != nullptr) {

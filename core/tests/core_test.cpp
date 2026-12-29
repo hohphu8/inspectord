@@ -6542,6 +6542,76 @@ void test_otel_exporter_ck28_1() {
     CHECK(leg1.find("\"parentSpanId\"") == std::string::npos);
     CHECK(leg1.find("\"service.name\",\"value\":{\"stringValue\":\"php-app\"}") !=
           std::string::npos);
+
+    // 5. Privacy canary: exception.message, exception.stacktrace, PHP warnings, and root
+    //    status.message must NEVER leak secrets by default (only opt-in via include_raw_errors).
+    TraceData canary;
+    canary.header.version = kTraceFormatVersion;
+    canary.header.wall_start_ns = 1700000200000000000ULL;
+    canary.header.duration_ns = 4'000'000ULL;
+    canary.method = "POST";
+    canary.uri = "/login";
+    canary.symbols = {{1, 10, 0, "Auth::login", "/app/Auth.php"}};
+    canary.events = {
+        {0, 0, 0, EventType::RequestBegin, 0},
+        {100'000, 1, 0, EventType::FuncBegin, 0},
+        {3'000'000, 1, 0, EventType::FuncEnd, static_cast<uint8_t>(EventFlags::Unwound)},
+        {4'000'000, 0, 0, EventType::RequestEnd, 0},
+    };
+    canary.header.event_count = static_cast<uint32_t>(canary.events.size());
+    canary.header.symbol_count = 1;
+
+    ErrorRecord e_uncaught;
+    e_uncaught.timestamp_ns = 2'000'000;
+    e_uncaught.kind = ErrorKind::Exception;
+    e_uncaught.severity = ErrorSeverity::Fatal;
+    e_uncaught.flags = static_cast<uint8_t>(ErrorFlags::Uncaught);
+    e_uncaught.type_name = "Illuminate\\Database\\QueryException";
+    e_uncaught.message =
+        "SQLSTATE[23000]: select * from users where email = 'alice@canary.test' and password='canary_pw_42'";
+    e_uncaught.stack_trace =
+        "#0 /app/Auth.php(22): login('alice@canary.test', 'canary_trace_77')";
+    e_uncaught.file = "/app/Auth.php";
+    e_uncaught.line = 22;
+    e_uncaught.origin_file = "/app/Auth.php";
+    e_uncaught.origin_line = 22;
+    e_uncaught.origin_func = "Auth::login";
+    canary.errors.push_back(e_uncaught);
+
+    ErrorRecord e_warn;
+    e_warn.timestamp_ns = 1'500'000;
+    e_warn.kind = ErrorKind::PhpError;
+    e_warn.severity = ErrorSeverity::Warning;
+    e_warn.type_name = "E_WARNING";
+    e_warn.message = "Auth header failed for token=canary_warn_99";
+    e_warn.file = "/app/Auth.php";
+    e_warn.line = 15;
+    e_warn.origin_file = "/app/Auth.php";
+    e_warn.origin_line = 15;
+    e_warn.origin_func = "Auth::login";
+    canary.errors.push_back(e_warn);
+
+    const AnalysisResult canary_an = analyze_trace(canary);
+    const std::string canary_safe = export_trace_to_otlp_json(canary, canary_an);
+    CHECK(canary_safe.find("Illuminate\\\\Database\\\\QueryException") != std::string::npos);
+    CHECK(canary_safe.find("E_WARNING") != std::string::npos);
+    CHECK(canary_safe.find("/app/Auth.php") != std::string::npos);
+    CHECK(canary_safe.find("exception.message") == std::string::npos);
+    CHECK(canary_safe.find("exception.stacktrace") == std::string::npos);
+    CHECK(canary_safe.find("alice@canary.test") == std::string::npos);
+    CHECK(canary_safe.find("canary_pw_42") == std::string::npos);
+    CHECK(canary_safe.find("canary_trace_77") == std::string::npos);
+    CHECK(canary_safe.find("canary_warn_99") == std::string::npos);
+
+    OtelExportOptions raw_err_opts;
+    raw_err_opts.include_raw_errors = true;
+    const std::string canary_raw = export_trace_to_otlp_json(canary, canary_an, raw_err_opts);
+    CHECK(canary_raw.find("exception.message") != std::string::npos);
+    CHECK(canary_raw.find("exception.stacktrace") != std::string::npos);
+    CHECK(canary_raw.find("alice@canary.test") != std::string::npos);
+    CHECK(canary_raw.find("canary_pw_42") != std::string::npos);
+    CHECK(canary_raw.find("canary_trace_77") != std::string::npos);
+    CHECK(canary_raw.find("canary_warn_99") != std::string::npos);
 }
 
 void test_pgsql_and_async_sql_ck29_1() {

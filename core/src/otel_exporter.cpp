@@ -279,6 +279,7 @@ void append_u64_decimal(std::string& out, uint64_t v) {
 void append_error_event(std::string& out,
                         uint64_t base_unix_ns,
                         const ErrorRecord& err,
+                        bool include_raw_errors,
                         bool& first_event) {
     if (!first_event) {
         out.push_back(',');
@@ -292,9 +293,11 @@ void append_error_event(std::string& out,
 
     AttrWriter attrs(out);
     attrs.add_string("exception.type", err.type_name.empty() ? "Error" : err.type_name);
-    attrs.add_string("exception.message", err.message);
-    if (!err.stack_trace.empty()) {
-        attrs.add_string("exception.stacktrace", err.stack_trace);
+    if (include_raw_errors) {
+        attrs.add_string("exception.message", err.message);
+        if (!err.stack_trace.empty()) {
+            attrs.add_string("exception.stacktrace", err.stack_trace);
+        }
     }
     const bool escaped = (err.flags & static_cast<uint8_t>(ErrorFlags::Uncaught)) != 0;
     attrs.add_bool("exception.escaped", escaped);
@@ -716,7 +719,8 @@ void append_resource_span(std::string& out,
         out.append(",\"events\":[");
         bool first_ev = true;
         for (const size_t eidx : root_error_indices) {
-            append_error_event(out, base_unix_ns, trace.errors[eidx], first_ev);
+            append_error_event(
+                out, base_unix_ns, trace.errors[eidx], options.include_raw_errors, first_ev);
             ++stats.error_events;
         }
         out.push_back(']');
@@ -730,8 +734,8 @@ void append_resource_span(std::string& out,
             const bool is_uncaught = (e.flags & static_cast<uint8_t>(ErrorFlags::Uncaught)) != 0;
             const bool is_fatal = (e.severity == ErrorSeverity::Fatal);
             if (is_uncaught || is_fatal) {
-                err_msg = e.type_name;
-                if (!e.message.empty()) {
+                err_msg = e.type_name.empty() ? "Error" : e.type_name;
+                if (options.include_raw_errors && !e.message.empty()) {
                     err_msg.append(": ");
                     err_msg.append(e.message);
                 }
@@ -817,7 +821,8 @@ void append_resource_span(std::string& out,
             out.append(",\"events\":[");
             bool first_ev = true;
             for (const size_t eidx : eit->second) {
-                append_error_event(out, base_unix_ns, trace.errors[eidx], first_ev);
+                append_error_event(
+                    out, base_unix_ns, trace.errors[eidx], options.include_raw_errors, first_ev);
                 ++stats.error_events;
             }
             out.push_back(']');

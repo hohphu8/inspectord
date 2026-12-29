@@ -425,6 +425,14 @@ bool parse_otlp_query_options(std::string_view query,
         }
     }
 
+    const std::string raw_err_s = get_query_param(query, "raw_errors");
+    if (!raw_err_s.empty()) {
+        if (!parse_query_bool_opt(raw_err_s, opts.include_raw_errors)) {
+            error_out = "invalid raw_errors parameter (expected 0, 1, true, or false)";
+            return false;
+        }
+    }
+
     const std::string min_us_s = get_query_param(query, "min_span_us");
     if (!min_us_s.empty()) {
         uint64_t us = 0;

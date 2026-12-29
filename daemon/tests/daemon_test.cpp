@@ -3530,9 +3530,19 @@ void test_otel_export_api_ck28_1() {
     gw_http[0].host = "billing.internal:8080";
     gw_http[0].path = "/pay";
 
+    std::vector<inspector::ErrorRecord> gw_errors(1);
+    gw_errors[0].timestamp_ns = 3'000'000;
+    gw_errors[0].kind = inspector::ErrorKind::Exception;
+    gw_errors[0].severity = inspector::ErrorSeverity::Error;
+    gw_errors[0].type_name = "RuntimeException";
+    gw_errors[0].message = "Query failed for alice@api-canary.test password=api_pw_99";
+    gw_errors[0].stack_trace = "#0 /app/Gateway.php(12): handle('api_trace_secret')";
+    gw_errors[0].file = "/app/Gateway.php";
+    gw_errors[0].line = 12;
+
     std::vector<uint8_t> raw_gw;
     CHECK(inspector::serialize_trace(gw_hdr, "GET", "/checkout?secret=123", gw_syms, gw_evs,
-                                     raw_gw, gw_queries, gw_http, {}, {}, {}, 0, &gw_ctx, {}));
+                                     raw_gw, gw_queries, gw_http, {}, gw_errors, {}, 0, &gw_ctx, {}));
 
     inspector::SymbolTable bill_syms;
     CHECK(bill_syms.reserve());
@@ -3582,14 +3592,21 @@ void test_otel_export_api_ck28_1() {
     CHECK(r1.find("\"Gateway::handle\"") != std::string::npos);
     CHECK(r1.find("9999") == std::string::npos);
     CHECK(r1.find("secret=123") == std::string::npos);
+    CHECK(r1.find("alice@api-canary.test") == std::string::npos);
+    CHECK(r1.find("api_pw_99") == std::string::npos);
+    CHECK(r1.find("api_trace_secret") == std::string::npos);
+    CHECK(r1.find("RuntimeException") != std::string::npos);
 
-    // 2. Single trace OTLP export with query overrides (php_spans=0, raw_sql=1, service=custom)
+    // 2. Single trace OTLP export with query overrides (php_spans=0, raw_sql=1, raw_errors=1, service=custom)
     const std::string r2 = http_request_local(
         port, "GET /api/traces/" + std::to_string(id_gw) +
-                  "/otlp?php_spans=0&raw_sql=1&service=custom-gw HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                  "/otlp?php_spans=0&raw_sql=1&raw_errors=1&service=custom-gw HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(r2.find("200 OK") != std::string::npos);
     CHECK(r2.find("\"Gateway::handle\"") == std::string::npos);
     CHECK(r2.find("9999") != std::string::npos);
+    CHECK(r2.find("alice@api-canary.test") != std::string::npos);
+    CHECK(r2.find("api_pw_99") != std::string::npos);
+    CHECK(r2.find("api_trace_secret") != std::string::npos);
     CHECK(r2.find("\"service.name\",\"value\":{\"stringValue\":\"custom-gw\"}") != std::string::npos);
 
     // 3. Invalid query parameter -> 400 Bad Request
@@ -3597,6 +3614,10 @@ void test_otel_export_api_ck28_1() {
         port, "GET /api/traces/" + std::to_string(id_gw) +
                   "/otlp?php_spans=maybe HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(r_bad.find("400 Bad Request") != std::string::npos);
+    const std::string r_bad_err = http_request_local(
+        port, "GET /api/traces/" + std::to_string(id_gw) +
+                  "/otlp?raw_errors=maybe HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(r_bad_err.find("400 Bad Request") != std::string::npos);
 
     // 4. Distributed multi-service OTLP bundle (/api/distributed/{trace_id}/otlp)
     const std::string tid_hex = inspector::format_trace_id(tid_hi, tid_lo);

@@ -99,6 +99,10 @@ try {
     foreach ($rspan['resource']['attributes'] ?? [] as $kv) {
         $resAttrs[$kv['key']] = $kv['value'];
     }
+    $version = phpversion('inspector');
+    $sdk = $resAttrs['telemetry.sdk.version']['stringValue'] ?? null;
+    $scope = $rspan['scopeSpans'][0]['scope']['version'] ?? null;
+    echo 'otel_version_match=' . ($sdk === $version && $scope === $version ? 'yes' : 'no') . "\n";
     $hasGwSpan = false;
     $hasExceptionEv = false;
     $hasAllocAttr = false;
@@ -264,6 +268,7 @@ try {
 ?>
 --EXPECT--
 gw_captured=yes
+otel_version_match=yes
 cli_stdout_rc=0 service=gateway
 cli_spans_ok=yes
 cli_sql_redacted=yes

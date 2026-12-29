@@ -9,7 +9,7 @@
 
 Low-overhead, local-first PHP 8.2-8.5 runtime profiler, C++20 epoll/SQLite daemon, CLI analyzer, and zero-dependency DevTools Web UI.
 
-Built to stay enabled during daily local development without stalling PHP workers, while giving end-to-end visibility into PHP execution, PDO/MySQLi SQL queries, Redis (`phpredis` + `Predis`), sync/async outbound HTTP calls, opt-in per-span memory deltas, exceptions/PHP errors, automated bottleneck diagnosis, before/after request diffs, performance trends, and W3C `traceparent` distributed tracing.
+Built to stay enabled during daily local development, CI performance gating, and selective staging/production profiling without stalling PHP workers -- giving end-to-end visibility into PHP execution, PDO/MySQLi/PostgreSQL (sync + async) SQL queries, Redis (`phpredis` + `Predis`), sync/async outbound HTTP calls, opt-in per-span memory deltas and ZendMM allocation churn, exceptions/PHP errors, long-running queue workers, automated bottleneck diagnosis, before/after request diffs, performance trends, W3C `traceparent` distributed tracing, and OpenTelemetry OTLP/HTTP export.
 
 ## Screenshots
 
@@ -64,6 +64,13 @@ Prebuilt Linux `x86_64` binaries (`inspectord`, `inspector-dump`, and PHP `8.2`-
 curl -fsSL https://raw.githubusercontent.com/hohphu8/inspectord/main/scripts/install.sh | sudo bash
 ```
 
+The default installer selects the latest stable release. To test the RC
+after its assets are published, specify the tag explicitly.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hohphu8/inspectord/v1.0.0-rc.1/scripts/install.sh | sudo bash -s -- --version v1.0.0-rc.1
+```
+
 Or build and install from a local checkout:
 
 ```bash
@@ -100,7 +107,7 @@ inspector-doctor
 
 ```text
 PHP CLI / PHP-FPM Worker (ext/modules/inspector.so, PHP 8.2-8.5 NTS)
-  |  Zend Observer hooks (userland calls, Fibers, PDO, MySQLi, Redis, cURL, Errors)
+  |  Zend Observer hooks (userland calls, Fibers, PDO, MySQLi, PgSQL, Redis, cURL, Errors)
   |  Pre-allocated 16B EventBuffer + optional memory & ZendMM alloc side buffers
   |  W3C traceparent + head/tail triggers + non-blocking fail-open AF_UNIX send (.itrace v9)
   v
@@ -113,16 +120,31 @@ DevTools Web UI (ui/, zero dependencies) + inspector-dump CLI + inspector-doctor
 ## Features
 
 - **Low-overhead selective tracing**: `always_on` skips internal functions and `/vendor/` files at Zend Observer registration time; switch to `deep` for full call-stack visibility. Fiber, generator, recursion, and exception-unwind aware.
-- **Zero-config SQL profiling (PDO + MySQLi)**: hooks PDO and MySQLi OOP/procedural APIs, resolves application call sites skipping `/vendor/`, fingerprints SQL, and flags duplicate, slow, failing, and N+1 queries.
+- **Zero-config SQL profiling (PDO + MySQLi + PostgreSQL, sync & async)**: hooks PDO, MySQLi (OOP/procedural + `MYSQLI_ASYNC` / `reap_async_query`), and native `ext/pgsql` (`pg_query*`, `pg_prepare`/`pg_execute`, `pg_send_*`/`pg_get_result`) with zero `libmysqlclient`/`libpq` compile dependency, resolves application call sites skipping `/vendor/`, fingerprints SQL (including PostgreSQL `$1` placeholders and dollar-quoted strings), tracks async union wall time & concurrency, and flags duplicate, slow, failing, and N+1 queries.
 - **Zero-config Redis profiling (`phpredis` + `Predis`)**: hooks `Redis`/`RedisCluster` and `Predis\Client`/`Pipeline` (even under `/vendor/`) with privacy-safe key pattern normalization, `AUTH`/`ACL`/`HELLO` redaction, cache hit/miss rate, pipeline batching, and repeated/blocking command detection.
 - **Sync and async outbound HTTP (`curl_exec`, `curl_multi_*`)**: traces Guzzle `CurlHandler` / `CurlMultiHandler` and Laravel `Http::pool()` with privacy-first URL sanitization, `DNS / TCP / TLS / TTFB / Download` phase timings, merged union wall time, and peak concurrency.
-- **W3C `traceparent` Distributed Tracing & OpenTelemetry OTLP/HTTP Bridge**: parses/inherits incoming `traceparent`, exposes `inspector_traceparent()` and `inspector_trace_context()`, supports opt-in automatic cURL header propagation (`inspector.propagate_traceparent=1`), renders cross-service Gantt waterfalls (`G`), exports OTLP/HTTP JSON on demand (CLI `--otel`, API `/otlp`, Web UI), and streams live batches asynchronously to Jaeger / Grafana Tempo / OpenTelemetry Collector via `inspectord --otlp-endpoint` (`docs/ck28.md`).
+- **Long-running Worker Mode** (`inspector.worker_mode=1`) isolates trace IDs, peak memory and triggers per job. Use `inspector_begin()`, `inspector_flush()` and `inspector_reset()` with sequential PHP NTS workers such as Laravel Queue, Horizon, Symfony Messenger and RoadRunner. See [worker setup](docs/production.md).
+- **Distributed tracing and OpenTelemetry**. Inherit W3C `traceparent`, opt into cURL propagation, and view cross-service spans on the Distributed tab (`G`). Export OTLP/HTTP JSON with `inspector-dump --otel`, via the API or Web UI, or stream batches with `inspectord --otlp-endpoint`. SQL is fingerprinted and raw error details are omitted by default. For raw SQL and error details, the CLI uses `--otel-raw-sql` and `--otel-raw-errors`, the daemon uses `--otlp-raw-sql` and `--otlp-raw-errors`, and the API accepts `raw_sql=1` and `raw_errors=1`. See [OTLP options](docs/ck28.md).
 - **Opt-in memory delta & ZendMM allocator tracking**: enable `inspector.memory_enabled=1` for Fiber-aware net/self memory hotspots and Memory Growth / Memory Released Flame Graphs, or enable `inspector.alloc_tracking=1` to hook ZendMM `emalloc`/`erealloc` for cumulative `Alloc Bytes` and `Alloc Count` Flame Graphs that expose transient allocation churn.
 - **Automated bottleneck analysis and Compare Insights**: deterministic 26-rule C++20 diagnosis engine across PHP, Database, Network, Redis, Memory/Allocations, Errors, and truncation, plus line-shift-resilient before/after request comparison (`fixed`, `new`, `regressed`, `improved`, `incomplete`).
 - **Performance Assertions & CI Regression Gate (`.inspector.yml`)**: assert single-trace, before/after compare, and multi-trace batch (`p50`/`p95`/`p99`/`max`) performance budgets in `inspector-dump` with `text`/`json`/`markdown` PR reports and strict exit codes (`0`/`1`/`2`/`3`), monitor live route budgets in `inspectord --budgets` + Trends UI, or drop `examples/ci/perf-gate.yml` into GitHub Actions.
 - **Request History & Performance Trends**: SQLite endpoint normalization and aggregated `p50`/`p95`/`p99` latency, error rate, chronological regression trend, time-series chart, live route budget badges, and top SQL/HTTP/Redis offenders across `15m` to `All` windows with zero PHP overhead.
-- **Trigger-based Profiling**: head-based on-demand triggers (HTTP header, query param, cookie with constant-time `trigger_token`), URI glob `include_uris`/`exclude_uris`, fork-safe probabilistic `sample_rate`, programmatic `inspector_trigger()`, propagated `traceparent` sampling, and tail-based `trigger_slow_ms` / `trigger_memory_mb` / `trigger_on_error` / `trigger_on_n_plus_one` capture.
-- **Fail-open multi-worker PHP-FPM support**: fork-safe PID tracking, bounded non-blocking Unix domain socket writes so a stopped or stalled daemon never hangs PHP workers, and decoupled batched SQLite ingest with automatic retention cleanup.
+- **Trigger-based Profiling & Production Hardening**: head-based on-demand triggers (HTTP header, query param, cookie with constant-time `trigger_token`), URI glob `include_uris`/`exclude_uris`, fork-safe probabilistic `sample_rate`, programmatic `inspector_trigger()`, propagated `traceparent` sampling, tail-based `trigger_slow_ms` / `trigger_memory_mb` / `trigger_on_error` / `trigger_on_n_plus_one`, plus daemon `--auth-token` (`INSPECTORD_AUTH_TOKEN`) Bearer + `HttpOnly; SameSite=Strict` Web UI auth, cross-origin CSRF defense, `--socket-mode`, and fail-open multi-worker PHP-FPM backpressure ([Production Guide](docs/production.md)).
+
+## Measured Overhead (PHP 8.4 NTS, Linux x86_64)
+
+| Benchmark | Result | Notes |
+|---|---|---|
+| C++ `EventBuffer::push` | `3.53 ns/event` | 16-byte flat event slot (`SymbolTable::lookup`: `5.94 ns/op`) |
+| `.itrace` v9 codec (40k events) | `8,475 MiB/s` encode / `2,921 MiB/s` decode | Zero-copy binary format |
+| Framework-style app (`app_with_vendor`) | **`+4.1%`** (`always_on`) | Skips internal functions & `/vendor/` at registration |
+| PHP Fibers (`fiber_churn`, 15k switches) | **`+4.7%`** (`always_on`) | Per-Fiber call stack & segment isolation |
+| PHP-FPM + OPcache (4 / 8 / 16 workers + daemon) | `+0.27 ms` / `+0.37 ms` / `+0.88 ms` median | 100% trace integrity (`1000/1000`, `1600/1600`, `3200/3200`) |
+| Worker Mode 100,000-job stress (`make test-worker`) | **`~12 us/job`**, `+128 KiB` RSS (`0 KiB` 50k->100k) | Per-job isolation, zero stray `RSHUTDOWN` trace |
+
+These figures describe one host and workload. The FPM benchmark runs five rounds by default and alternates configuration order. Compare latency on an otherwise idle host.
+
+Reproduce locally with `make bench`, `make bench-fpm`, `make bench-laravel`, and `make test-worker`.
 
 ## Building from Source
 
@@ -198,7 +220,7 @@ inspector.propagate_hosts=127.0.0.1,localhost,*.internal
 Open `http://127.0.0.1:9090` to explore Performance Trends (`T`), Distributed Waterfall (`G`), and all 9 DevTools tabs (`1`-`9`, `?` for shortcuts):
 
 1. `Timeline / Flame Graph` (`1`): chronological Timeline, Left-Heavy Time / Memory Growth / Memory Released / Alloc Bytes / Alloc Count Flame Graphs, SQL, HTTP, Redis, and Error tracks, Perfetto JSON export.
-2. `Database` (`2`): PDO/MySQLi query timeline, N+1 and error alerts, SQL copy.
+2. `Database` (`2`): PDO/MySQLi/PgSQL (sync + async) query timeline, N+1 and error alerts, SQL copy.
 3. `Hotspots` (`3`): sortable time, memory delta, and ZendMM allocation breakdown per function.
 4. `Call Tree` (`4`): virtualized expandable call hierarchy.
 5. `Compare` (`5`): pin a baseline to diff duration, memory, allocations, SQL, HTTP, Redis, errors, functions, and Insights.
@@ -248,7 +270,10 @@ Inspect offline `.itrace` files (v1-v9 compatible) or verify your environment:
 
 | Endpoint | Description |
 |---|---|
-| `GET /api/health` | Daemon health check, stored trace count, `budgets_configured` flag, and live `otlp` bridge telemetry |
+| `GET /api/health` | Daemon health check, version, auth/bind status, stored trace count, `http` & `ingest` telemetry, `budgets_configured`, and live `otlp` bridge telemetry (returns minimal liveness JSON when unauthenticated with `--auth-token`) |
+| `GET /api/auth/status` | Reports `auth_required` and `authenticated` state for the Web UI |
+| `POST /api/auth/login` | Exchanges Bearer header or JSON `{"token":"..."}` for an `HttpOnly; SameSite=Strict` session cookie |
+| `POST /api/auth/logout` | Revokes the session cookie |
 | `GET /api/budgets` | Loaded `.inspector.yml` route budgets configuration (when `--budgets` is enabled) |
 | `GET /api/storage` | Storage usage, retention policy, and auto-cleanup stats |
 | `POST /api/storage/cleanup` | Run retention cleanup, incremental vacuum, and WAL checkpoint |
@@ -275,6 +300,7 @@ Starting with CK19, `inspectord` automatically cleans up unpinned traces using `
 | Directive | Default | Scope | Description |
 |---|---|---|---|
 | `inspector.enabled` | `0` | `SYSTEM` | Enable event recording and Zend Observer registration |
+| `inspector.worker_mode` | `0` | `SYSTEM \| PERDIR` | Long-running worker mode: stay idle in `RINIT` until `inspector_begin()`, keep persistent DB/Redis/cURL tracking |
 | `inspector.mode` | `always_on` | `SYSTEM` | `always_on`, `deep`, or `observer_only` |
 | `inspector.memory_enabled` | `0` | `SYSTEM` | Opt-in per-span Zend memory snapshot capture (`int64_t` side buffer) |
 | `inspector.alloc_tracking` | `0` | `SYSTEM` | Opt-in ZendMM allocator-level tracking (`AllocSample` side buffer; exposes cumulative bytes & count) |
@@ -311,6 +337,8 @@ make test-core-asan    # Run C++ unit tests with ASan, UBSan, and LSan
 make test-ext          # Run PHPT extension test suite
 make test-fpm          # Run multi-worker PHP-FPM integrity and backpressure tests
 make test-mysqli       # Run real MariaDB/MySQL MySQLi verification harness
+make test-pgsql        # Run real PostgreSQL ext/pgsql verification harness
+make test-worker       # Run 100,000-job long-running worker mode stress & RSS test
 make test-laravel      # Verify on a Laravel app with PHP-FPM + OPcache
 make test-laravel-http # Verify sync/async HTTP tracing on Laravel with PHP-FPM + OPcache
 make doctor            # Run inspector-doctor environment diagnostics
@@ -335,10 +363,11 @@ make clean             # Remove build artifacts
 - `docker/`: PHP 8.2-8.5 extension container definition (`docker/Dockerfile.php`).
 - `ui/`: Zero-dependency HTML/CSS/JS DevTools frontend.
 - `benchmarks/`: Core microbenchmarks, PHP/FPM overhead suites, and Laravel/MySQLi verification harnesses.
-- `docs/`: Detailed design notes, screenshots (`docs/assets/`), and checkpoint logs (`docs/ck01.md` through `docs/ck28.md`).
+- `docs/`: Detailed design notes, screenshots (`docs/assets/`), [Production Deployment & Troubleshooting Guide](docs/production.md), and checkpoint logs (`docs/ck01.md` through `docs/ck29.md`).
 
 ## Documentation, contributing, and security
 
+- Production deployment, worker integration, and troubleshooting: [docs/production.md](docs/production.md).
 - Architecture notes and checkpoint logs: [docs/](docs/) and [CHANGELOG.md](CHANGELOG.md).
 - Local setup, coding rules, and PR checklist: [CONTRIBUTING.md](CONTRIBUTING.md).
 - Threat model and private vulnerability reporting: [SECURITY.md](SECURITY.md).

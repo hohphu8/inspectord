@@ -41,7 +41,7 @@ class Server {
 public:
     static constexpr size_t kMaxClients = 512;
     static constexpr size_t kMaxBatchSize = 64;
-    static constexpr size_t kMaxQueuedFrames = 256;
+    static constexpr size_t kMaxQueuedFrames = 2048;
     static constexpr size_t kMaxQueuedBytes = 128U * 1024U * 1024U;
     static constexpr int kClientRecvBufBytes = 1024 * 1024;
     static constexpr uint64_t kClientIdleTimeoutNs = 5'000'000'000ULL;

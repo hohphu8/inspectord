@@ -90,6 +90,23 @@ jobs:
             )
           done
 
+      - name: Verify release versions
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        shell: bash
+        run: |
+          version="$(build/daemon/inspectord --version)"
+          version="${version#inspectord }"
+          test -n "$version"
+          if [[ "$RELEASE_TAG" == v* ]]; then
+            test "v$version" = "$RELEASE_TAG"
+          fi
+          test "$(build/cli/inspector-dump --version)" = "inspector-dump $version"
+          for ver in 8.2 8.3 8.4 8.5; do
+            actual="$(php${ver} -n -d extension="$PWD/stage-ext-${ver}/inspector.so" -r 'echo phpversion("inspector");')"
+            test "$actual" = "$version"
+          done
+
       - name: Verify max GLIBC symbol version <= 2.35
         run: |
           python3 - <<'PY'
@@ -128,6 +145,8 @@ jobs:
             php:8.4-cli-bookworm bash -euo pipefail -c "
               apt-get update -qq && apt-get install -y -qq --no-install-recommends libsqlite3-0 curl >/dev/null
               cat /tmp/install.sh | bash -s -- --version '${TAG}' --prefix /usr/local
+              inspectord --version
+              inspector-dump --version
               inspectord --help >/dev/null
               inspector-dump --help >/dev/null
               php -d extension=inspector.so -d inspector.enabled=1 -d inspector.socket= -r 'exit(is_array(inspector_status()) ? 0 : 1);'
@@ -140,6 +159,8 @@ jobs:
             ubuntu:22.04 bash -euo pipefail -c "
               apt-get update -qq && apt-get install -y -qq --no-install-recommends libsqlite3-0 libstdc++6 curl ca-certificates >/dev/null
               cat /tmp/install.sh | bash -s -- --version '${TAG}' --prefix /usr/local --no-ext
+              inspectord --version
+              inspector-dump --version
               inspectord --help >/dev/null
               inspector-dump --help >/dev/null
             "
@@ -155,6 +176,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
           generate_release_notes: true
           files: |
             dist/*.tar.gz

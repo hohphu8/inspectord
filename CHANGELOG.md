@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.0.0-rc.1] - 2026-12-29
+
+### Added
+
+- **CK29.1 (PostgreSQL Native `ext/pgsql` & MySQLi Async SQL Instrumentation)**:
+  - Zero-dependency Zend Observer instrumentation for native PostgreSQL (`pg_connect`, `pg_pconnect`, `pg_close`, `pg_cancel_query`, `pg_connection_reset`, `pg_query`, `pg_query_params`, `pg_prepare`, `pg_execute`, `pg_send_query`, `pg_send_query_params`, `pg_send_prepare`, `pg_send_execute`, `pg_get_result`) and MySQLi Async (`MYSQLI_ASYNC` + `reap_async_query`), staying 100% compatible with `.itrace` v9 via `QueryFlags::DriverPgSQL` and `QueryFlags::Async`.
+  - Extended SQL fingerprinting for PostgreSQL `$1`/`$2` positional placeholders, dollar-quoted strings (`$$...$$` / `$tag$...$tag$`), and `E'...'` escape strings; generalized driver attribution (`pdo`/`mysqli`/`pgsql`/`mixed`); and added sweep-line `query_wall_ns` + `max_concurrency` tracking across Analyzer, Diagnosis, Compare, CLI, OTLP (`db.system = "postgresql"`), and Web UI (`docs/ck29.md`).
+  - Added ephemeral real-database integration harnesses `make test-pgsql` (`benchmarks/pgsql_run.php`, read-only safe against external DSNs) and extended `make test-mysqli` (`benchmarks/mysqli_run.php`).
+- **CK29.2 (Long-Running Worker Mode)**:
+  - Added `inspector.worker_mode=0|1` INI plus `inspector_begin()`, `inspector_flush()`, and `inspector_reset()` PHP APIs for sequential PHP NTS workers including Laravel Queue, Horizon, Symfony Messenger and RoadRunner.
+  - Provides per-job W3C `trace_id`/`span_id`, per-job peak memory (without mutating PHP's global `memory_get_peak_usage()`, including lightweight peak-only ZendMM tracking when `trigger_memory_mb > 0`), per-job head/tail trigger evaluation, persistent cross-job connection/prepared-statement/Redis/cURL state tracking, full Fiber (`EG(current_fiber_context)` + caller `Fiber::resume`) & deep wrapper stack balance, zero stray `RSHUTDOWN` trace on normal exit while preserving fatal/OOM crash capture, PHPT tests `041`-`042`, and a 100,000-job RSS stress harness (`make test-worker`, `~12 us/job`, flat RSS).
+- **CK29.3 (Production Hardening & Operational Readiness)**:
+  - Added constant-time Bearer + `HttpOnly; SameSite=Strict` cookie authentication (`--auth-token` / `INSPECTORD_AUTH_TOKEN`, `GET /api/auth/status`, `POST /api/auth/login`, `POST /api/auth/logout`), Web UI Token Sign-In modal & Sign Out button with epoch-guarded race-safe session teardown, minimal unauthenticated `/api/health` liveness probe, cross-origin CSRF protection (`403 Forbidden` on `Origin` mismatch for mutating requests), security response headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`), and monotonic deadline/size caps (`400`/`413`/`431`).
+  - Added `--socket-mode <octal>` (failing closed on `chmod()` errors), `0600` lock files, `--version` / `-V` on `inspectord` and `inspector-dump`, rich `/api/health` ingest & HTTP telemetry, `inspector-doctor --auth-token` + `pgsql` + `daemon_security` checks, and `043-production-hardening.phpt`.
+  - Added comprehensive [Production Deployment & Troubleshooting Guide](docs/production.md) covering PHP-FPM, Laravel Queue/Horizon, Symfony Messenger, RoadRunner, `systemd`, reverse proxies, `/api/health` monitoring, and troubleshooting.
+
+### Security & Reliability
+
+- **OTLP Error Privacy Default (`--otlp-raw-errors` / `--otel-raw-errors` / `?raw_errors=1`)**: omitted `exception.message`, `exception.stacktrace`, and raw error details in root span `status.message` from OTLP/HTTP JSON exports by default so PII, credentials, and Laravel `QueryException` bound SQL values cannot leak to third-party collectors (`exception.type` and `code.*` metadata remain exported; explicit opt-in flag restores raw error details).
+- **High-Concurrency Ingest Burst Queue**: raised `Server::kMaxQueuedFrames` from `256` to `2048` (still bounded by the `128 MiB` byte cap) to absorb bursts of small traces. The 16-worker PHP-FPM benchmark retained all 3,200 measured traces in five rounds.
+
 ## [0.6.0] - 2026-12-28
 
 ### Added

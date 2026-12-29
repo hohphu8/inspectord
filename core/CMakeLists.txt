@@ -25,7 +25,7 @@ target_include_directories(inspector_core
 
 target_compile_definitions(inspector_core
     PRIVATE
-        INSPECTOR_VERSION_STR="${PROJECT_VERSION}"
+        INSPECTOR_VERSION_STR="${INSPECTOR_VERSION_STRING}"
 )
 
 set_target_properties(inspector_core PROPERTIES

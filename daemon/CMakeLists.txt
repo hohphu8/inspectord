@@ -22,7 +22,7 @@ target_link_libraries(inspectord_lib
 
 target_compile_definitions(inspectord_lib
     PUBLIC
-        INSPECTOR_VERSION_STR="${PROJECT_VERSION}"
+        INSPECTOR_VERSION_STR="${INSPECTOR_VERSION_STRING}"
 )
 
 target_compile_options(inspectord_lib PRIVATE

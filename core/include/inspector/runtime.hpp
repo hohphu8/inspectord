@@ -193,6 +193,15 @@ public:
                              bool is_error,
                              std::string_view resolved_sql = {},
                              bool cancel = false) noexcept;
+    [[nodiscard]] uint64_t current_request_offset_ns() const noexcept;
+    int64_t record_query(uint64_t start_ns,
+                         uint64_t end_ns,
+                         QueryOp op,
+                         std::string_view sql,
+                         std::string_view origin_file,
+                         uint32_t origin_line,
+                         std::string_view origin_func,
+                         uint8_t flags) noexcept;
     void mark_query_error(uint32_t query_idx) noexcept;
     void record_dropped_query() noexcept;
 

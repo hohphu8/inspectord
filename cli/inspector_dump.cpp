@@ -158,14 +158,27 @@ void print_summary(const inspector::TraceData& data, const inspector::AnalysisRe
                 analysis.mismatched_ends,
                 analysis.fiber_switches);
     if (analysis.query_analysis.total_queries > 0) {
-        const double sql_ms =
-            static_cast<double>(analysis.query_analysis.total_query_ns) / 1'000'000.0;
-        std::printf("SQL:      %" PRIu64 " queries (%.3f ms, duplicates=%" PRIu64
-                    ", n+1_groups=%" PRIu32 ")\n",
-                    analysis.query_analysis.total_queries,
-                    sql_ms,
-                    analysis.query_analysis.duplicate_queries,
-                    analysis.query_analysis.n_plus_one_groups);
+        const auto& qa = analysis.query_analysis;
+        const double sql_ms = static_cast<double>(qa.total_query_ns) / 1'000'000.0;
+        if (qa.async_queries > 0) {
+            const double wall_ms = static_cast<double>(qa.query_wall_ns) / 1'000'000.0;
+            std::printf("SQL:      %" PRIu64 " queries (wall=%.3f ms, sum=%.3f ms, async=%" PRIu64
+                        ", max_conc=%" PRIu32 ", duplicates=%" PRIu64 ", n+1_groups=%" PRIu32 ")\n",
+                        qa.total_queries,
+                        wall_ms,
+                        sql_ms,
+                        qa.async_queries,
+                        qa.max_concurrency,
+                        qa.duplicate_queries,
+                        qa.n_plus_one_groups);
+        } else {
+            std::printf("SQL:      %" PRIu64 " queries (%.3f ms, duplicates=%" PRIu64
+                        ", n+1_groups=%" PRIu32 ")\n",
+                        qa.total_queries,
+                        sql_ms,
+                        qa.duplicate_queries,
+                        qa.n_plus_one_groups);
+        }
     }
     if (analysis.http_analysis.total_requests > 0) {
         const double http_ms =
@@ -350,17 +363,30 @@ void print_http(const inspector::TraceData& data, const inspector::AnalysisResul
 
 void print_queries(const inspector::TraceData& data, const inspector::AnalysisResult& analysis) {
     const auto& qa = analysis.query_analysis;
-    std::printf("\nSQL Groups (total=%" PRIu64 ", duplicates=%" PRIu64 ", n+1=%" PRIu32 "):\n",
-                qa.total_queries,
-                qa.duplicate_queries,
-                qa.n_plus_one_groups);
+    if (qa.async_queries > 0) {
+        std::printf("\nSQL Groups (total=%" PRIu64 ", async=%" PRIu64 ", wall=%.3fms, sum=%.3fms"
+                    ", max_conc=%" PRIu32 ", duplicates=%" PRIu64 ", n+1=%" PRIu32 "):\n",
+                    qa.total_queries,
+                    qa.async_queries,
+                    static_cast<double>(qa.query_wall_ns) / 1'000'000.0,
+                    static_cast<double>(qa.total_query_ns) / 1'000'000.0,
+                    qa.max_concurrency,
+                    qa.duplicate_queries,
+                    qa.n_plus_one_groups);
+    } else {
+        std::printf("\nSQL Groups (total=%" PRIu64 ", duplicates=%" PRIu64 ", n+1=%" PRIu32 "):\n",
+                    qa.total_queries,
+                    qa.duplicate_queries,
+                    qa.n_plus_one_groups);
+    }
     for (const auto& g : qa.groups) {
         const double total_ms = static_cast<double>(g.total_ns) / 1'000'000.0;
-        const char* drv = inspector::query_group_driver_str(g.has_pdo, g.has_mysqli);
-        std::printf("  [x%" PRIu64 "  %.3fms  %s%s%s] %s\n",
+        const char* drv = inspector::query_group_driver_str(g.has_pdo, g.has_mysqli, g.has_pgsql);
+        std::printf("  [x%" PRIu64 "  %.3fms  %s%s%s%s] %s\n",
                     g.count,
                     total_ms,
                     drv,
+                    g.async_count > 0 ? "  ASYNC" : "",
                     g.is_n_plus_one ? "  N+1" : "",
                     g.is_duplicate ? "  DUP" : "",
                     g.fingerprint.c_str());
@@ -373,14 +399,20 @@ void print_queries(const inspector::TraceData& data, const inspector::AnalysisRe
     }
     if (!data.queries.empty()) {
         std::printf("\nSQL Timeline:\n");
-        std::printf("%-10s %-10s %-7s %-14s %s\n", "START(ms)", "DUR(ms)", "DRIVER", "OP", "SQL");
+        std::printf("%-10s %-10s %-7s %-18s %s\n", "START(ms)", "DUR(ms)", "DRIVER", "OP", "SQL");
         for (const auto& q : data.queries) {
-            std::printf("%-10.3f %-10.3f %-7s %-14s %s\n",
+            const bool is_async =
+                (q.flags & static_cast<uint8_t>(inspector::QueryFlags::Async)) != 0;
+            const bool is_err =
+                (q.flags & static_cast<uint8_t>(inspector::QueryFlags::Error)) != 0;
+            std::printf("%-10.3f %-10.3f %-7s %-18s %s%s%s\n",
                         static_cast<double>(q.start_ns) / 1'000'000.0,
                         static_cast<double>(q.duration_ns) / 1'000'000.0,
                         inspector::query_driver_str(q.flags),
                         inspector::query_op_str(q.op),
-                        q.sql.c_str());
+                        q.sql.c_str(),
+                        is_async ? " [ASYNC]" : "",
+                        is_err ? " [ERR]" : "");
         }
     }
 }
@@ -734,7 +766,7 @@ bool write_chrome_trace(const char* out_path,
                          "\"pid\":%" PRIu32 ",\"tid\":%" PRIu32
                          ",\"args\":{\"driver\":\"%s\",\"op\":\"%s\",\"sql\":\"%s\","
                          "\"origin_file\":\"%s\",\"origin_line\":%" PRIu32
-                         ",\"origin_func\":\"%s\",\"error\":%s}}",
+                         ",\"origin_func\":\"%s\",\"error\":%s,\"async\":%s}}",
                          qname.c_str(),
                          static_cast<double>(q.start_ns) / 1'000.0,
                          static_cast<double>(q.duration_ns) / 1'000.0,
@@ -747,6 +779,9 @@ bool write_chrome_trace(const char* out_path,
                          q.origin_line,
                          qfunc.c_str(),
                          (q.flags & static_cast<uint8_t>(inspector::QueryFlags::Error)) != 0
+                             ? "true"
+                             : "false",
+                         (q.flags & static_cast<uint8_t>(inspector::QueryFlags::Async)) != 0
                              ? "true"
                              : "false");
         }

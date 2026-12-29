@@ -456,8 +456,11 @@
     if (d === "mysqli") {
       return '<span class="badge badge-accent">MySQLi</span>';
     }
+    if (d === "pgsql") {
+      return '<span class="badge badge-svc">PgSQL</span>';
+    }
     if (d === "mixed") {
-      return '<span class="badge badge-warn">PDO+MySQLi</span>';
+      return '<span class="badge badge-warn">Mixed</span>';
     }
     return '<span class="badge badge-muted">PDO</span>';
   }
@@ -465,7 +468,8 @@
   function sqlDriverLabel(driver) {
     const d = (driver || "pdo").toLowerCase();
     if (d === "mysqli") return "MySQLi";
-    if (d === "mixed") return "PDO+MySQLi";
+    if (d === "pgsql") return "PgSQL";
+    if (d === "mixed") return "Mixed";
     return "PDO";
   }
 
@@ -2231,9 +2235,12 @@
               : "badge badge-muted";
     }
 
+    const asyncSqlCount = a.async_queries || 0;
     const sqlKpi =
       a.total_queries > 0
-        ? `${a.total_queries} (${fmtMs(a.total_query_ns)} ms)`
+        ? asyncSqlCount > 0
+          ? `${a.total_queries} (${fmtMs(a.query_wall_ns || a.total_query_ns)} ms wall · ${fmtMs(a.total_query_ns)} ms sum) <span class="badge badge-accent">${asyncSqlCount} async</span>`
+          : `${a.total_queries} (${fmtMs(a.total_query_ns)} ms)`
         : "0";
 
     const httpKpiExtra = [];
@@ -3504,9 +3511,15 @@
 
     if (queries.length > 0) {
       const ySqlHdr = padTop + sqlRow * rowH + 10;
+      const sqlAsyncCount = d.analysis ? d.analysis.async_queries || 0 : 0;
+      const sqlMaxConc = d.analysis ? d.analysis.query_max_concurrency || 0 : 0;
+      const sqlHdrMeta =
+        sqlAsyncCount > 0 || sqlMaxConc > 1
+          ? ` (${queries.length} · ${sqlAsyncCount} async · peak ×${Math.max(1, sqlMaxConc)} in-flight)`
+          : ` (${queries.length})`;
       ctx.fillStyle = "#5eead4";
       ctx.font = "11px ui-monospace, monospace";
-      ctx.fillText(`SQL Queries (${queries.length})`, padX, ySqlHdr);
+      ctx.fillText(`SQL Queries${sqlHdrMeta}`, padX, ySqlHdr);
 
       ctx.font = "12px ui-monospace, monospace";
       for (const item of sqlPlaced) {
@@ -3517,14 +3530,16 @@
         const dim = (hasSearch && !isMatch) || (!hasSearch && state.selectedSpan && !isSelected);
 
         ctx.globalAlpha = dim ? 0.34 : 1.0;
-        const isMysqli = (q.driver || "pdo") === "mysqli";
+        const drv = (q.driver || "pdo").toLowerCase();
         ctx.fillStyle = q.error
           ? "#991b1b"
           : isMatch
             ? "#d97706"
-            : isMysqli
-              ? "#0e7490"
-              : "#0f766e";
+            : drv === "pgsql"
+              ? "#1d4ed8"
+              : drv === "mysqli"
+                ? "#0e7490"
+                : "#0f766e";
         ctx.fillRect(x0, ySql, w, h);
         ctx.strokeStyle = isSelected
           ? "#f8fafc"
@@ -3540,7 +3555,8 @@
           ctx.rect(x0 + 4, ySql, w - 8, h);
           ctx.clip();
           ctx.fillStyle = "#f0fdfa";
-          ctx.fillText(`${sqlDriverLabel(q.driver)}: ${q.sql}`, x0 + 5, ySql + 16);
+          const asyncPfx = q.async ? "[async] " : "";
+          ctx.fillText(`${asyncPfx}${sqlDriverLabel(q.driver)}: ${q.sql}`, x0 + 5, ySql + 16);
           ctx.restore();
         }
 
@@ -4064,12 +4080,14 @@
         sqlCrumbHtml = `<div class="inspector-breadcrumbs">${parts.join('<span class="crumb-sep">&rsaquo;</span>')}</div>`;
       }
 
+      const asyncBadge = q.async ? '<span class="badge badge-accent">async</span>' : "";
       el.className = `span-inspector ${q.error ? "is-error" : "is-sql"}`;
       el.innerHTML = `
         <div class="inspector-top">
           <div class="inspector-title">
             <span class="badge badge-ok">SQL #${state.selectedSpan.queryIdx + 1} · ${esc(q.op)}</span>
             ${renderSqlDriverBadge(q.driver)}
+            ${asyncBadge}
             ${errBadge}
             <span class="muted">${esc(loc)}</span>
           </div>
@@ -4792,6 +4810,9 @@
           const isSevere = g.is_n_plus_one || g.error_count > 0;
           const cls = isSevere ? "db-alert-card n-plus-one" : "db-alert-card";
           const tags = [renderSqlDriverBadge(g.driver)];
+          if ((g.async_count || 0) > 0) {
+            tags.push('<span class="badge badge-accent">async</span>');
+          }
           if (g.is_n_plus_one) {
             tags.push('<span class="badge badge-err">Potential N+1</span>');
           } else if (g.is_duplicate) {
@@ -4823,13 +4844,14 @@
 
     if (queries.length === 0) {
       els.dbQueriesBody.innerHTML =
-        '<tr><td colspan="8" class="muted">No SQL queries (PDO / MySQLi) recorded for this request.</td></tr>';
+        '<tr><td colspan="8" class="muted">No SQL queries (PDO / MySQLi / PgSQL) recorded for this request.</td></tr>';
       return;
     }
 
     els.dbQueriesBody.innerHTML = queries
       .map((q, idx) => {
         const origin = q.origin_file ? `${q.origin_file}:${q.origin_line}` : "-";
+        const asyncTag = q.async ? ' <span class="badge badge-accent">async</span>' : "";
         const errTag = q.error ? ' <span class="badge badge-err">error</span>' : "";
         const hl = state.highlightedQueryIndices.has(idx) ? " row-highlight" : "";
         return `
@@ -4838,7 +4860,7 @@
             <td class="num">${fmtMs(q.start_ns)}</td>
             <td class="num"><strong>${fmtDur(q.duration_ns)}</strong></td>
             <td>${renderSqlDriverBadge(q.driver)}</td>
-            <td>${esc(q.op)}${errTag}</td>
+            <td>${esc(q.op)}${asyncTag}${errTag}</td>
             <td title="${esc(q.origin_func || "")}">${esc(origin)}</td>
             <td class="sql-cell" title="${esc(q.sql)}">${esc(q.sql)}</td>
             <td class="sticky-action"><button class="btn btn-sm" data-copy-sql="${idx}">Copy</button></td>
@@ -8788,9 +8810,10 @@
     } else if (hit.query) {
       const q = hit.query;
       const loc = q.origin_file ? `${q.origin_file}:${q.origin_line}` : "(unknown origin)";
+      const asyncBadge = q.async ? ' <span class="badge badge-accent">async</span>' : "";
       const errBadge = q.error ? ' <span class="badge badge-err">error</span>' : "";
       els.tooltip.innerHTML =
-        `<strong>${esc(sqlDriverLabel(q.driver))} (${esc(q.op)})</strong>${errBadge}<br>` +
+        `<strong>${esc(sqlDriverLabel(q.driver))} (${esc(q.op)})</strong>${asyncBadge}${errBadge}<br>` +
         `<span class="muted">${esc(loc)}</span><br>` +
         `duration: ${fmtDur(q.duration_ns)} · start: ${fmtMs(q.start_ns)} ms<br>` +
         `${esc(q.sql.slice(0, 220))}`;

@@ -414,7 +414,7 @@ PHP);
     assertTrue(!str_contains(json_encode($c1['detail']), 'SECRET_BIND_VAL_999'), 'bound param never leaked');
     assertEq($c1['php'][2]['driver'], 'mysqli', 'PHP API driver=mysqli');
     assertEq($c1['php'][2]['op'], 'execute_query', 'PHP API op=execute_query');
-    echo "PASS [1/10] OOP query, real_query, execute_query (no double-count), multi_query, prepare+execute (no bind leakage)\n";
+    echo "PASS [1/11] OOP query, real_query, execute_query (no double-count), multi_query, prepare+execute (no bind leakage)\n";
 
     // 2. Procedural mysqli_* + stmt_init + stmt_prepare + stmt_execute + mysqli_execute alias + close
     $c2 = $runScenario('proc_all', <<<'PHP'
@@ -455,7 +455,7 @@ PHP);
     assertEq(count($q2), 6, 'proc_all query count');
     assertEq(array_column($q2, 'driver'), array_fill(0, 6, 'mysqli'), 'proc_all driver=mysqli');
     assertEq(array_column($q2, 'op'), ['query', 'real_query', 'execute_query', 'multi_query', 'execute', 'execute'], 'proc_all ops');
-    echo "PASS [2/10] Procedural mysqli_query, real_query, execute_query, multi_query, prepare, stmt_init+prepare, stmt_execute & mysqli_execute alias\n";
+    echo "PASS [2/11] Procedural mysqli_query, real_query, execute_query, multi_query, prepare, stmt_init+prepare, stmt_execute & mysqli_execute alias\n";
 
     // 3. Interleaved OOP & Procedural + re-prepare + close + handle reuse + mysqli_stmt::__construct
     $c3 = $runScenario('lifecycle_interleaved', <<<'PHP'
@@ -569,7 +569,7 @@ echo json_encode(inspector_queries());
 PHP);
 
     $q3 = $c3['detail']['queries'];
-    assertEq(count($q3), 12, 'lifecycle_interleaved query count');
+    assertEq(count($q3), 14, 'lifecycle_interleaved query count (includes int+str MYSQLI_ASYNC)');
     assertEq($q3[0]['sql'], 'SELECT 1 AS first_sql', 'first stmt sql');
     assertEq($q3[1]['sql'], 'SELECT 2 AS second_sql', 're-prepared stmt sql');
     assertEq($q3[2]['op'], 'prepare', 'failed re-prepare recorded');
@@ -581,10 +581,16 @@ PHP);
     assertEq($q3[6]['sql'], 'SELECT 5 AS ctor_init_sql', '1-arg ctor + prepare + execute #1');
     assertEq($q3[7]['sql'], 'SELECT 5 AS ctor_init_sql', '1-arg ctor + prepare + execute #2');
     assertEq($q3[8]['sql'], 'SELECT 6 AS unbuffered_sql', 'MYSQLI_USE_RESULT recorded');
-    assertEq($q3[9]['sql'], 'SELECT 101 AS stringable_direct', 'Stringable direct query captured');
-    assertEq($q3[10]['sql'], 'SELECT 102 AS stringable_reprep', 'Stringable re-prepare updates SQL');
-    assertEq($q3[11]['sql'], 'SELECT 8 AS subclass_sql', 'subclass parent::query recorded once (MYSQLI_ASYNC int+str skipped)');
-    echo "PASS [3/10] Interleaved OOP/procedural, re-prepare, Stringable, close, handle reuse, ctor, subclass & MYSQLI_ASYNC skip\n";
+    assertEq($q3[9]['sql'], 'SELECT 7 AS async_deferred_sql', 'MYSQLI_ASYNC int query captured');
+    assertEq($q3[9]['op'], 'async_query', 'MYSQLI_ASYNC int op=async_query');
+    assertEq($q3[9]['async'], true, 'MYSQLI_ASYNC int async=true');
+    assertEq($q3[10]['sql'], 'SELECT 77 AS async_str_sql', 'MYSQLI_ASYNC numeric-string query captured');
+    assertEq($q3[10]['op'], 'async_query', 'MYSQLI_ASYNC numeric-string op=async_query');
+    assertEq($q3[10]['async'], true, 'MYSQLI_ASYNC numeric-string async=true');
+    assertEq($q3[11]['sql'], 'SELECT 101 AS stringable_direct', 'Stringable direct query captured');
+    assertEq($q3[12]['sql'], 'SELECT 102 AS stringable_reprep', 'Stringable re-prepare updates SQL');
+    assertEq($q3[13]['sql'], 'SELECT 8 AS subclass_sql', 'subclass parent::query recorded once');
+    echo "PASS [3/11] Interleaved OOP/procedural, re-prepare, Stringable, close, handle reuse, ctor, subclass & MYSQLI_ASYNC\n";
 
     // 4. Error modes: MYSQLI_REPORT_OFF (false) vs MYSQLI_REPORT_STRICT (exception) for prepare & execute/query
     $c4 = $runScenario('errors_off_and_strict', <<<'PHP'
@@ -647,7 +653,7 @@ PHP);
         'query', 'prepare', 'real_query', 'execute_query', 'multi_query', 'multi_query', 'execute',
         'query', 'prepare', 'real_query', 'execute_query', 'multi_query', 'multi_query', 'prepare', 'execute',
     ], 'errors_off_and_strict ops');
-    echo "PASS [4/10] MYSQLI_REPORT_OFF and MYSQLI_REPORT_STRICT errors (including late multi_query next_result)\n";
+    echo "PASS [4/11] MYSQLI_REPORT_OFF and MYSQLI_REPORT_STRICT errors (including late multi_query next_result)\n";
 
     // 5. PDO (pdo_mysql) + MySQLi in the SAME request
     $c5 = $runScenario('pdo_and_mysqli_mixed', <<<'PHP'
@@ -681,7 +687,7 @@ PHP, 'always_on', 0, 4096, true);
         }
     }
     assertTrue($mixedFound, 'shared SQL fingerprint across PDO + MySQLi reports driver=mixed');
-    echo "PASS [5/10] PDO (pdo_mysql) + MySQLi mixed in same request (including driver=mixed shared group)\n";
+    echo "PASS [5/11] PDO (pdo_mysql) + MySQLi mixed in same request (including driver=mixed shared group)\n";
 
     // 6 & 7. N+1 detection skipping /vendor/ + Eager optimized + Compare
     $vendorDir = $tmpDir . '/vendor/dbwrap';
@@ -762,7 +768,7 @@ PHP);
         }
     }
     assertTrue($fixedRow !== null && $fixedRow['driver'] === 'mysqli', 'Compare fixed N+1 row driver=mysqli');
-    echo "PASS [6/10] N+1 detection skipping /vendor/ + Compare N+1 -> Eager (fixed_n_plus_one=1, driver=mysqli)\n";
+    echo "PASS [6/11] N+1 detection skipping /vendor/ + Compare N+1 -> Eager (fixed_n_plus_one=1, driver=mysqli)\n";
 
     // 8. Deep mode + memory_enabled=1 + Fiber interleaved MySQLi queries (including error handler during execute_query)
     $c8 = $runScenario('deep_mem_fiber', <<<'PHP'
@@ -804,7 +810,7 @@ PHP, 'deep', 1, 8192);
     assertEq($c8['detail']['analysis']['balanced'], true, 'deep_mem_fiber balanced=true');
     assertTrue($c8['detail']['analysis']['fiber_switches'] >= 4, 'deep_mem_fiber recorded fiber switches');
     assertEq(count($c8['detail']['queries']), 6, 'deep_mem_fiber recorded all 6 MySQLi queries including error handler + Fiber');
-    echo "PASS [7/10] Deep mode + memory_enabled=1 + Fiber interleaved MySQLi queries (incl. execute_query error handler)\n";
+    echo "PASS [7/11] Deep mode + memory_enabled=1 + Fiber interleaved MySQLi queries (incl. execute_query error handler)\n";
 
     // 9. Event buffer truncation with MySQLi queries
     $c9 = $runScenario('truncated_events', <<<'PHP'
@@ -823,7 +829,7 @@ PHP, 'always_on', 1, 4);
     assertEq($c9['detail']['analysis']['has_memory'], true, 'truncated trace preserves span memory');
     assertEq($c9['detail']['analysis']['has_total_net_memory'], false, 'truncated trace omits total net memory');
     assertEq(count($c9['detail']['queries']), 3, 'all 3 MySQLi queries preserved despite event buffer truncation');
-    echo "PASS [8/10] Event buffer truncation with memory_enabled=1 + MySQLi queries\n";
+    echo "PASS [8/11] Event buffer truncation with memory_enabled=1 + MySQLi queries\n";
 
     // 10. Chrome Trace parity (daemon API vs CLI inspector-dump) + CLI --queries & --compare
     $chromeDaemon = httpGetJson("{$baseUrl}/api/traces/{$c1['id']}/chrome-trace");
@@ -861,9 +867,128 @@ PHP, 'always_on', 1, 4);
     assertEq($extractSql($chromeDaemon), $extractSql($chromeCli), 'Daemon vs CLI Chrome Trace SQL parity');
     assertEq($extractSql($chromeDaemon)[2]['driver'], 'mysqli', 'Chrome Trace driver=mysqli');
     assertEq($extractSql($chromeDaemon)[2]['op'], 'execute_query', 'Chrome Trace op=execute_query');
-    echo "PASS [9/10] CLI --queries, --compare, and Daemon vs CLI Chrome Trace parity\n";
+    echo "PASS [9/11] CLI --queries, --compare, and Daemon vs CLI Chrome Trace parity\n";
 
-    echo "PASS [10/10] All CK17 real-MariaDB MySQLi instrumentation assertions verified!\n";
+    // 11. CK29.1: Parallel MYSQLI_ASYNC (OOP + procedural), async errors, unreaped close/shutdown,
+    //     concurrency wall-clock vs sum, OTLP inspector.db.async, and CLI async output.
+    foreach (['always_on', 'deep'] as $asyncMode) {
+        $cAsync = $runScenario('mysqli_async_parallel_' . $asyncMode, <<<'PHP'
+mysqli_report(MYSQLI_REPORT_OFF);
+$c1 = $connectMysqli();
+$c2 = $connectMysqli();
+
+// Parallel async queries on two connections (OOP + procedural)
+assert($c1->query("SELECT SLEEP(0.08) AS par_a", MYSQLI_ASYNC) === true);
+assert(mysqli_query($c2, "SELECT SLEEP(0.08) AS par_b", MYSQLI_ASYNC) === true);
+
+$pending = [$c1, $c2];
+while (!empty($pending)) {
+    $read = $err = $rej = $pending;
+    $ready = mysqli_poll($read, $err, $rej, 1);
+    if ($ready === 0) {
+        continue;
+    }
+    foreach ($read as $link) {
+        if ($link === $c1) {
+            $res = $c1->reap_async_query();
+            if ($res instanceof mysqli_result) $res->free();
+        } else {
+            $res = mysqli_reap_async_query($c2);
+            if ($res instanceof mysqli_result) mysqli_free_result($res);
+        }
+        $pending = array_values(array_filter($pending, fn($x) => $x !== $link));
+    }
+}
+
+// Async SQL error under MYSQLI_REPORT_OFF (returns false on reap)
+assert($c1->query("SELECT * FROM missing_async_off_tbl", MYSQLI_ASYNC) === true);
+$r = $e = $j = [$c1];
+while (mysqli_poll($r, $e, $j, 1) === 0) { $r = $e = $j = [$c1]; }
+assert($c1->reap_async_query() === false);
+
+// Async SQL error under MYSQLI_REPORT_STRICT (throws on reap)
+mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+assert($c2->query("SELECT * FROM missing_async_strict_tbl", MYSQLI_ASYNC) === true);
+$r = $e = $j = [$c2];
+while (mysqli_poll($r, $e, $j, 1) === 0) { $r = $e = $j = [$c2]; }
+$threw = false;
+try {
+    mysqli_reap_async_query($c2);
+} catch (mysqli_sql_exception $ex) {
+    $threw = true;
+}
+assert($threw === true);
+
+// Unreaped async query finalized on close()
+mysqli_report(MYSQLI_REPORT_OFF);
+$c3 = $connectMysqli();
+assert($c3->query("SELECT 901 AS unreaped_on_close", MYSQLI_ASYNC) === true);
+$c3->close();
+
+// Unreaped async query finalized at RSHUTDOWN
+$c4 = $connectMysqli();
+assert($c4->query("SELECT 902 AS unreaped_on_rshutdown", MYSQLI_ASYNC) === true);
+
+$c1->close();
+$c2->close();
+echo json_encode(inspector_queries());
+PHP, $asyncMode);
+
+        $an = $cAsync['detail']['analysis'];
+        $qs = $cAsync['detail']['queries'];
+        assertEq(count($qs), 6, "{$asyncMode}: all 6 async queries captured (incl. unreaped close + rshutdown)");
+        assertEq($an['async_queries'], 6, "{$asyncMode}: analysis.async_queries=6");
+        assertTrue($an['query_max_concurrency'] >= 2, "{$asyncMode}: query_max_concurrency >= 2");
+        assertTrue($an['total_query_ns'] >= 130_000_000, "{$asyncMode}: total_query_ns >= 130ms (2x80ms sum)");
+        assertTrue($an['query_wall_ns'] < $an['total_query_ns'], "{$asyncMode}: query_wall_ns < total_query_ns (overlap)");
+        foreach ($qs as $idx => $qr) {
+            assertEq($qr['driver'], 'mysqli', "{$asyncMode}: q[{$idx}] driver=mysqli");
+            assertEq($qr['op'], 'async_query', "{$asyncMode}: q[{$idx}] op=async_query");
+            assertEq($qr['async'], true, "{$asyncMode}: q[{$idx}] async=true");
+        }
+        $bySql = [];
+        foreach ($qs as $qr) {
+            $bySql[$qr['sql']] = $qr;
+        }
+        assertEq($bySql['SELECT * FROM missing_async_off_tbl']['error'], true, "{$asyncMode}: async off error=true");
+        assertEq($bySql['SELECT * FROM missing_async_strict_tbl']['error'], true, "{$asyncMode}: async strict error=true");
+        assertEq($bySql['SELECT 901 AS unreaped_on_close']['error'], false, "{$asyncMode}: unreaped close recorded");
+        assertEq($bySql['SELECT 902 AS unreaped_on_rshutdown']['error'], false, "{$asyncMode}: unreaped rshutdown recorded");
+
+        // Verify OTLP export carries inspector.db.async=true and db.system=mysql
+        $otlp = httpGetJson("{$baseUrl}/api/traces/{$cAsync['id']}/otlp");
+        $otlpJson = json_encode($otlp);
+        assertTrue(str_contains($otlpJson, '"inspector.db.async"'), "{$asyncMode}: OTLP includes inspector.db.async");
+        assertTrue(str_contains($otlpJson, '"mysql"'), "{$asyncMode}: OTLP includes db.system=mysql");
+
+        // Verify CLI summary + queries + chrome-trace include async metadata
+        $cliAsyncOut = [];
+        $cliAsyncChrome = $tmpDir . "/chrome_async_{$asyncMode}.json";
+        exec(
+            sprintf(
+                '%s %s --summary --queries --chrome-trace %s 2>&1',
+                escapeshellarg($cliBin),
+                escapeshellarg($cAsync['file']),
+                escapeshellarg($cliAsyncChrome)
+            ),
+            $cliAsyncOut,
+            $cliAsyncRc
+        );
+        assertEq($cliAsyncRc, 0, "{$asyncMode}: CLI async dump rc=0");
+        $cliAsyncTxt = implode("\n", $cliAsyncOut);
+        assertTrue(str_contains($cliAsyncTxt, 'async=6'), "{$asyncMode}: CLI summary shows async=6");
+        assertTrue(str_contains($cliAsyncTxt, '[ASYNC]'), "{$asyncMode}: CLI queries shows [ASYNC]");
+        $ctAsync = json_decode((string)file_get_contents($cliAsyncChrome), true);
+        $sqlAsyncEvents = array_values(array_filter(
+            $ctAsync['traceEvents'] ?? [],
+            fn($e) => ($e['cat'] ?? '') === 'sql'
+        ));
+        assertEq(count($sqlAsyncEvents), 6, "{$asyncMode}: Chrome trace has 6 SQL events");
+        assertEq($sqlAsyncEvents[0]['args']['async'] ?? null, true, "{$asyncMode}: Chrome trace SQL args.async=true");
+    }
+    echo "PASS [10/11] CK29.1 parallel MYSQLI_ASYNC (always_on & deep), errors, unreaped close/RSHUTDOWN, wall<sum, OTLP & CLI\n";
+
+    echo "PASS [11/11] All CK17 + CK29.1 real-MariaDB MySQLi instrumentation assertions verified!\n";
 } finally {
     try {
         if ($admin instanceof mysqli) {

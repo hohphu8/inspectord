@@ -4007,6 +4007,145 @@ void test_otlp_bridge_async_batch_retry_and_fail_open_ck28_2() {
     }
 }
 
+void test_pgsql_and_async_sql_api_ck29_1() {
+    const std::string db_path =
+        "/tmp/inspectord_pgsql_async_" + std::to_string(::getpid()) + ".db";
+    remove_db_files(db_path);
+
+    const uint8_t kPg = static_cast<uint8_t>(inspector::QueryFlags::DriverPgSQL);
+    const uint8_t kAsync = static_cast<uint8_t>(inspector::QueryFlags::Async);
+    const uint8_t kErr = static_cast<uint8_t>(inspector::QueryFlags::Error);
+
+    auto make_pg_trace = [&](bool parallel_async) {
+        inspector::TraceData td;
+        td.header.version = inspector::kTraceFormatVersion;
+        td.header.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+        td.header.pid = 4242;
+        td.header.wall_start_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        td.header.duration_ns = 250'000'000ULL;
+        td.method = "GET";
+        td.uri = "/api/pg";
+        inspector::SymbolTable syms;
+        const uint32_t sym_id =
+            syms.intern(0x2902, "PgController", "index", "/app/PgController.php", 10, 0);
+        td.events = {
+            {0, 0, 0, inspector::EventType::RequestBegin, 0},
+            {5'000'000ULL, sym_id, 1, inspector::EventType::FuncBegin, 0},
+            {240'000'000ULL, sym_id, 1, inspector::EventType::FuncEnd, 0},
+            {250'000'000ULL, 0, 0, inspector::EventType::RequestEnd, 0},
+        };
+        td.header.symbol_count = static_cast<uint32_t>(syms.size());
+        td.header.event_count = static_cast<uint32_t>(td.events.size());
+        if (parallel_async) {
+            td.queries.push_back({10'000'000ULL,
+                                  100'000'000ULL,
+                                  20,
+                                  inspector::QueryOp::AsyncQuery,
+                                  static_cast<uint8_t>(kPg | kAsync),
+                                  "SELECT * FROM users WHERE id = $1",
+                                  "/app/PgController.php",
+                                  "PgController::index"});
+            td.queries.push_back({30'000'000ULL,
+                                  100'000'000ULL,
+                                  24,
+                                  inspector::QueryOp::AsyncQueryParams,
+                                  static_cast<uint8_t>(kPg | kAsync),
+                                  "SELECT * FROM orders WHERE user_id = $1",
+                                  "/app/PgController.php",
+                                  "PgController::index"});
+            td.queries.push_back({140'000'000ULL,
+                                  10'000'000ULL,
+                                  28,
+                                  inspector::QueryOp::AsyncExecute,
+                                  static_cast<uint8_t>(kPg | kAsync | kErr),
+                                  "SELECT * FROM bad_pg WHERE id = $1",
+                                  "/app/PgController.php",
+                                  "PgController::index"});
+        } else {
+            td.queries.push_back({10'000'000ULL,
+                                  100'000'000ULL,
+                                  20,
+                                  inspector::QueryOp::Query,
+                                  kPg,
+                                  "SELECT * FROM users WHERE id = $1",
+                                  "/app/PgController.php",
+                                  "PgController::index"});
+            td.queries.push_back({110'000'000ULL,
+                                  100'000'000ULL,
+                                  24,
+                                  inspector::QueryOp::QueryParams,
+                                  kPg,
+                                  "SELECT * FROM orders WHERE user_id = $1",
+                                  "/app/PgController.php",
+                                  "PgController::index"});
+        }
+        std::vector<uint8_t> raw;
+        CHECK(inspector::serialize_trace(
+            td.header, td.method, td.uri, syms, td.events, raw, td.queries));
+        inspector::TraceData decoded;
+        CHECK(inspector::deserialize_trace(raw, decoded));
+        return std::make_pair(std::move(decoded), std::move(raw));
+    };
+
+    inspectord::Storage storage;
+    CHECK(storage.open(db_path));
+
+    auto [t_seq, raw_seq] = make_pg_trace(false);
+    auto [t_par, raw_par] = make_pg_trace(true);
+    const int64_t id_seq = storage.insert_trace(t_seq, inspector::analyze_trace(t_seq), raw_seq);
+    const int64_t id_par = storage.insert_trace(t_par, inspector::analyze_trace(t_par), raw_par);
+    CHECK(id_seq > 0 && id_par > 0);
+
+    inspectord::HttpServer http;
+    CHECK(http.start("127.0.0.1", 0, db_path, ""));
+    const uint16_t port = http.bound_port();
+    std::atomic<bool> stop_flag{false};
+    std::thread http_thread([&]() { http.run(stop_flag); });
+
+    auto get = [&](const std::string& path) {
+        return http_request_local(port, "GET " + path + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    };
+
+    // 1. Detail API: async_queries, query_wall_ns, query_max_concurrency, driver=pgsql, async=true
+    const std::string detail = get("/api/traces/" + std::to_string(id_par));
+    CHECK(detail.find("\"async_queries\":3") != std::string::npos);
+    CHECK(detail.find("\"query_wall_ns\":130000000") != std::string::npos);
+    CHECK(detail.find("\"query_max_concurrency\":2") != std::string::npos);
+    CHECK(detail.find("\"driver\":\"pgsql\"") != std::string::npos);
+    CHECK(detail.find("\"op\":\"async_query_params\"") != std::string::npos);
+    CHECK(detail.find("\"async\":true") != std::string::npos);
+    CHECK(detail.find("\"async_count\":1") != std::string::npos);
+
+    // 2. Chrome Trace API: driver=pgsql & async=true
+    const std::string chrome = get("/api/traces/" + std::to_string(id_par) + "/chrome-trace");
+    CHECK(chrome.find("\"driver\":\"pgsql\"") != std::string::npos);
+    CHECK(chrome.find("\"async\":true") != std::string::npos);
+
+    // 3. OTLP API: db.system=postgresql & inspector.db.async=true
+    const std::string otlp = get("/api/traces/" + std::to_string(id_par) + "/otlp");
+    CHECK(otlp.find("\"postgresql\"") != std::string::npos);
+    CHECK(otlp.find("\"inspector.db.async\"") != std::string::npos);
+
+    // 4. Compare API: query_wall_ns delta + driver=pgsql
+    const std::string cmp = get(
+        "/api/compare?base=" + std::to_string(id_seq) + "&target=" + std::to_string(id_par));
+    CHECK(cmp.find("\"query_wall_ns\":-70000000") != std::string::npos);
+    CHECK(cmp.find("\"driver\":\"pgsql\"") != std::string::npos);
+
+    // 5. Trends API: SQL offender driver=pgsql
+    const std::string trends = get("/api/trends?window=3600");
+    CHECK(trends.find("\"driver\":\"pgsql\"") != std::string::npos);
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    http.stop();
+    http_thread.join();
+    storage.close();
+    remove_db_files(db_path);
+}
+
 }  // namespace
 
 int main() {
@@ -4034,6 +4173,7 @@ int main() {
     test_alloc_v9_api_chrome_trace_compare_and_budgets();
     test_otel_export_api_ck28_1();
     test_otlp_bridge_async_batch_retry_and_fail_open_ck28_2();
+    test_pgsql_and_async_sql_api_ck29_1();
     std::puts("inspectord_test: all tests passed");
     return 0;
 }

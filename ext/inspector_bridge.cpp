@@ -9,6 +9,8 @@
 #include "inspector/trace_context.hpp"
 #include "inspector/trigger.hpp"
 
+static_assert(INSPECTOR_MAX_SQL_BYTES == inspector::Runtime::kMaxSqlBytes);
+
 namespace {
 
 #ifdef ZTS
@@ -644,6 +646,31 @@ int64_t inspector_bridge_pdo_query_end(uintptr_t frame_ptr,
                                        bool cancel) {
     return g_runtime.on_pdo_query_end(
         frame_ptr, is_error, make_sv(resolved_sql, resolved_sql_len), cancel);
+}
+
+uint64_t inspector_bridge_current_request_offset_ns(void) {
+    return g_runtime.current_request_offset_ns();
+}
+
+int64_t inspector_bridge_record_query(uint64_t start_ns,
+                                      uint64_t end_ns,
+                                      uint8_t op,
+                                      const char *sql,
+                                      size_t sql_len,
+                                      const char *origin_file,
+                                      size_t origin_file_len,
+                                      uint32_t origin_line,
+                                      const char *origin_func,
+                                      size_t origin_func_len,
+                                      uint8_t flags) {
+    return g_runtime.record_query(start_ns,
+                                  end_ns,
+                                  static_cast<inspector::QueryOp>(op),
+                                  make_sv(sql, sql_len),
+                                  make_sv(origin_file, origin_file_len),
+                                  origin_line,
+                                  make_sv(origin_func, origin_func_len),
+                                  flags);
 }
 
 void inspector_bridge_mark_query_error(uint32_t query_idx) {

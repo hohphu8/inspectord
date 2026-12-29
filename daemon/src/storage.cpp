@@ -537,8 +537,8 @@ bool Storage::open(const std::string& db_path) {
                         if (!ok) break;
 
                         for (const auto& g : r.qa.groups) {
-                            const char* drv =
-                                inspector::query_group_driver_str(g.has_pdo, g.has_mysqli);
+                            const char* drv = inspector::query_group_driver_str(
+                                g.has_pdo, g.has_mysqli, g.has_pgsql);
                             sqlite3_reset(ins_q.get());
                             sqlite3_clear_bindings(ins_q.get());
                             sqlite3_bind_int64(ins_q.get(), 1, r.id);
@@ -949,7 +949,8 @@ std::vector<int64_t> Storage::insert_traces_batch(const std::vector<PendingTrace
         }
 
         for (const auto& g : analysis.query_analysis.groups) {
-            const char* drv = inspector::query_group_driver_str(g.has_pdo, g.has_mysqli);
+            const char* drv =
+                inspector::query_group_driver_str(g.has_pdo, g.has_mysqli, g.has_pgsql);
             sqlite3_reset(qs);
             sqlite3_clear_bindings(qs);
             sqlite3_bind_int64(qs, 1, trace_id);

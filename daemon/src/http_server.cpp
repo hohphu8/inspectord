@@ -554,7 +554,9 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
                       ",\"unclosed_frames\":%" PRIu32 ",\"mismatched_ends\":%" PRIu32
                       ",\"fiber_switches\":%" PRIu32 ",\"total_calls\":%" PRIu64
                       ",\"last_observed_ns\":%" PRIu64 ",\"unobserved_tail_ns\":%" PRIu64
-                      ",\"total_queries\":%" PRIu64 ",\"total_query_ns\":%" PRIu64
+                      ",\"total_queries\":%" PRIu64 ",\"async_queries\":%" PRIu64
+                      ",\"total_query_ns\":%" PRIu64 ",\"query_wall_ns\":%" PRIu64
+                      ",\"query_max_concurrency\":%" PRIu32
                       ",\"duplicate_queries\":%" PRIu64 ",\"n_plus_one_groups\":%" PRIu32
                       ",\"total_http_requests\":%" PRIu64 ",\"async_http_requests\":%" PRIu64
                       ",\"total_http_ns\":%" PRIu64 ",\"http_wall_ns\":%" PRIu64
@@ -591,7 +593,10 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
                       analysis.last_observed_ns,
                       analysis.unobserved_tail_ns,
                       analysis.query_analysis.total_queries,
+                      analysis.query_analysis.async_queries,
                       analysis.query_analysis.total_query_ns,
+                      analysis.query_analysis.query_wall_ns,
+                      analysis.query_analysis.max_concurrency,
                       analysis.query_analysis.duplicate_queries,
                       analysis.query_analysis.n_plus_one_groups,
                       analysis.http_analysis.total_requests,
@@ -820,6 +825,9 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
         out.append(",\"error\":");
         out.append((q.flags & static_cast<uint8_t>(inspector::QueryFlags::Error)) != 0 ? "true"
                                                                                        : "false");
+        out.append(",\"async\":");
+        out.append((q.flags & static_cast<uint8_t>(inspector::QueryFlags::Async)) != 0 ? "true"
+                                                                                       : "false");
         out.push_back('}');
     }
 
@@ -830,7 +838,8 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
             out.push_back(',');
         }
         out.append("{\"driver\":");
-        append_json_string(out, inspector::query_group_driver_str(g.has_pdo, g.has_mysqli));
+        append_json_string(
+            out, inspector::query_group_driver_str(g.has_pdo, g.has_mysqli, g.has_pgsql));
         out.append(",\"fingerprint\":");
         append_json_string(out, g.fingerprint);
         out.append(",\"sample_sql\":");
@@ -843,6 +852,8 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
         append_json_string(out, g.origin_func);
         out.append(",\"count\":");
         out.append(std::to_string(g.count));
+        out.append(",\"async_count\":");
+        out.append(std::to_string(g.async_count));
         out.append(",\"total_ns\":");
         out.append(std::to_string(g.total_ns));
         out.append(",\"max_ns\":");
@@ -1244,6 +1255,10 @@ std::string build_chrome_trace_json(const inspector::TraceData& trace,
             out.append((q.flags & static_cast<uint8_t>(inspector::QueryFlags::Error)) != 0
                            ? "true"
                            : "false");
+            out.append(",\"async\":");
+            out.append((q.flags & static_cast<uint8_t>(inspector::QueryFlags::Async)) != 0
+                           ? "true"
+                           : "false");
             out.append("}}");
         }
     }
@@ -1535,6 +1550,8 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
     out.append(std::to_string(cmp.delta_total_queries));
     out.append(",\"total_query_ns\":");
     out.append(std::to_string(cmp.delta_total_query_ns));
+    out.append(",\"query_wall_ns\":");
+    out.append(std::to_string(cmp.delta_query_wall_ns));
     out.append(",\"duplicate_queries\":");
     out.append(std::to_string(cmp.delta_duplicate_queries));
     out.append(",\"n_plus_one_groups\":");

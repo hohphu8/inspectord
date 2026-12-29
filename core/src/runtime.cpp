@@ -432,6 +432,24 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
         buffer_.push(end_ev);
     }
 
+    // Keep queries chronologically ordered when async SQL completes out of dispatch order.
+    if (queries_.size() > 1) {
+        bool has_async = false;
+        for (const auto& q : queries_) {
+            if ((q.flags & static_cast<uint8_t>(QueryFlags::Async)) != 0) {
+                has_async = true;
+                break;
+            }
+        }
+        if (has_async) {
+            std::stable_sort(
+                queries_.begin(), queries_.end(),
+                [](const QueryRecord& a, const QueryRecord& b) {
+                    return a.start_ns < b.start_ns;
+                });
+        }
+    }
+
     uint32_t trigger_flags = manual_triggered_ ? static_cast<uint32_t>(TriggerReason::Manual) : 0U;
     if (trigger_policy_active_) {
         bool has_n_plus_one = false;
@@ -999,8 +1017,7 @@ void Runtime::on_pdo_prepare_begin(uintptr_t frame_ptr,
         pending_prepares_.push_back(PendingPrepare{
             .frame_ptr = frame_ptr,
             .start_ns = start_ns,
-            .driver_flags = static_cast<uint8_t>(
-                driver_flags & static_cast<uint8_t>(QueryFlags::DriverMySQLi)),
+            .driver_flags = static_cast<uint8_t>(driver_flags & kQueryPreserveMask),
             .sql = std::string(sql.data(), len),
         });
     } catch (...) {
@@ -1110,8 +1127,7 @@ void Runtime::on_pdo_query_begin(uintptr_t frame_ptr,
             .start_ns = start_ns,
             .origin_line = origin_line,
             .op = op,
-            .driver_flags = static_cast<uint8_t>(
-                driver_flags & static_cast<uint8_t>(QueryFlags::DriverMySQLi)),
+            .driver_flags = static_cast<uint8_t>(driver_flags & kQueryPreserveMask),
             .sql = std::string(resolved_sql.data(), len),
             .origin_file = std::string(origin_file),
             .origin_func = std::string(origin_func),
@@ -1199,6 +1215,55 @@ void Runtime::mark_query_error(uint32_t query_idx) noexcept {
         queries_[query_idx].flags |= static_cast<uint8_t>(QueryFlags::Error);
     }
     has_active_error_ = true;
+}
+
+uint64_t Runtime::current_request_offset_ns() const noexcept {
+    if (!request_active_) {
+        return 0;
+    }
+    const uint64_t now = monotonic_now_ns();
+    return (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
+}
+
+int64_t Runtime::record_query(uint64_t start_ns,
+                              uint64_t end_ns,
+                              QueryOp op,
+                              std::string_view sql,
+                              std::string_view origin_file,
+                              uint32_t origin_line,
+                              std::string_view origin_func,
+                              uint8_t flags) noexcept {
+    if (!request_active_ || sql.empty()) {
+        return -1;
+    }
+    const bool is_error = (flags & static_cast<uint8_t>(QueryFlags::Error)) != 0;
+    if (is_error) {
+        has_active_error_ = true;
+    }
+    if (queries_.size() >= kMaxQueriesPerRequest) {
+        ++dropped_queries_;
+        return -1;
+    }
+    try {
+        const size_t len = std::min(sql.size(), kMaxSqlBytes);
+        QueryRecord rec;
+        rec.start_ns = start_ns;
+        rec.duration_ns = (end_ns >= start_ns) ? (end_ns - start_ns) : 0;
+        rec.origin_line = origin_line;
+        rec.op = op;
+        rec.flags = static_cast<uint8_t>(
+            (flags & kQueryPreserveMask) |
+            (is_error ? static_cast<uint8_t>(QueryFlags::Error) : uint8_t{0}));
+        rec.sql = std::string(sql.data(), len);
+        rec.origin_file = std::string(origin_file);
+        rec.origin_func = std::string(origin_func);
+        const int64_t idx = static_cast<int64_t>(queries_.size());
+        queries_.push_back(std::move(rec));
+        return idx;
+    } catch (...) {
+        ++dropped_queries_;
+        return -1;
+    }
 }
 
 void Runtime::record_dropped_query() noexcept {

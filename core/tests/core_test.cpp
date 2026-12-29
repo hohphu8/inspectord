@@ -6544,6 +6544,162 @@ void test_otel_exporter_ck28_1() {
           std::string::npos);
 }
 
+void test_pgsql_and_async_sql_ck29_1() {
+    using namespace inspector;
+    const uint8_t kPg = static_cast<uint8_t>(QueryFlags::DriverPgSQL);
+    const uint8_t kAsync = static_cast<uint8_t>(QueryFlags::Async);
+    const uint8_t kErr = static_cast<uint8_t>(QueryFlags::Error);
+
+    // 1. PostgreSQL SQL fingerprinting ($1/$2, IN ($1,$2), dollar-quoted strings, E'...', casts, identifier safety)
+    CHECK(fingerprint_sql("SELECT * FROM users WHERE id = $1 AND org = $2") ==
+          "SELECT * FROM users WHERE id = ? AND org = ?");
+    CHECK(fingerprint_sql("SELECT * FROM items WHERE id IN ($1, $2, $3)") ==
+          "SELECT * FROM items WHERE id IN (?)");
+    CHECK(fingerprint_sql("SELECT $1::int, $2::text FROM users WHERE body = $$secret '123'$$") ==
+          "SELECT ?::int, ?::text FROM users WHERE body = ?");
+    CHECK(fingerprint_sql("INSERT INTO notes(txt) VALUES ($tag$hello $1 world$tag$)") ==
+          "INSERT INTO notes(txt) VALUES (?)");
+    CHECK(fingerprint_sql("SELECT * FROM t WHERE name = E'O\\'Brien\\\\x' AND id = $10") ==
+          "SELECT * FROM t WHERE name = ? AND id = ?");
+    CHECK(fingerprint_sql("SELECT foo$1 FROM v$session WHERE id = $1") ==
+          "SELECT foo$1 FROM v$session WHERE id = ?");
+
+    // 2. Driver/op helpers & mixed driver combinations
+    CHECK(std::string(query_driver_str(kPg)) == "pgsql");
+    CHECK(std::string(query_driver_str(kPg | kAsync)) == "pgsql");
+    CHECK(std::string(query_group_driver_str(false, false, true)) == "pgsql");
+    CHECK(std::string(query_group_driver_str(true, false, true)) == "mixed");
+    CHECK(std::string(query_group_driver_str(false, true, true)) == "mixed");
+    CHECK(std::string(query_op_str(QueryOp::QueryParams)) == "query_params");
+    CHECK(std::string(query_op_str(QueryOp::AsyncQuery)) == "async_query");
+    CHECK(std::string(query_op_str(QueryOp::AsyncQueryParams)) == "async_query_params");
+    CHECK(std::string(query_op_str(QueryOp::AsyncPrepare)) == "async_prepare");
+    CHECK(std::string(query_op_str(QueryOp::AsyncExecute)) == "async_execute");
+
+    // 3. Runtime::record_query out-of-order async insertion + chronological sort + v9 codec round-trip
+    Runtime rt;
+    CHECK(rt.init(64, false));
+    rt.on_request_begin(true, Mode::AlwaysOn);
+    // Insert later-starting query first (reaped first) and earlier-starting query second
+    CHECK(rt.record_query(30'000'000ULL,
+                          130'000'000ULL,
+                          QueryOp::AsyncQueryParams,
+                          "SELECT * FROM orders WHERE user_id = $1",
+                          "/app/pg.php",
+                          25,
+                          "loadOrders",
+                          static_cast<uint8_t>(kPg | kAsync)) == 0);
+    CHECK(rt.record_query(10'000'000ULL,
+                          110'000'000ULL,
+                          QueryOp::AsyncQuery,
+                          "SELECT * FROM users WHERE id = $1",
+                          "/app/pg.php",
+                          20,
+                          "loadOrders",
+                          static_cast<uint8_t>(kPg | kAsync)) == 1);
+    CHECK(rt.record_query(130'000'000ULL,
+                          140'000'000ULL,
+                          QueryOp::AsyncExecute,
+                          "SELECT * FROM bad_tbl WHERE id = $1",
+                          "/app/pg.php",
+                          30,
+                          "loadOrders",
+                          static_cast<uint8_t>(kPg | kAsync | kErr)) == 2);
+    rt.on_request_end(RequestMeta{});
+
+    // Chronologically sorted by start_ns on request end!
+    CHECK(rt.queries().size() == 3);
+    CHECK(rt.queries()[0].start_ns == 10'000'000ULL);
+    CHECK(rt.queries()[0].op == QueryOp::AsyncQuery);
+    CHECK(rt.queries()[1].start_ns == 30'000'000ULL);
+    CHECK(rt.queries()[1].op == QueryOp::AsyncQueryParams);
+    CHECK(rt.queries()[2].start_ns == 130'000'000ULL);
+    CHECK(rt.queries()[2].op == QueryOp::AsyncExecute);
+    CHECK((rt.queries()[2].flags & kErr) != 0);
+
+    // .itrace v9 round-trip preserves PgSQL + Async + new ops
+    TraceData td;
+    td.header.version = kTraceFormatVersion;
+    td.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+    td.header.wall_start_ns = 1700000200000000000ULL;
+    td.header.duration_ns = 200'000'000ULL;
+    td.method = "GET";
+    td.uri = "/pg-async";
+    SymbolTable syms;
+    const uint32_t sym_id = syms.intern(0x2901, "", "heavyCompute", "/app/pg.php", 10, 0);
+    td.events = {
+        {0, 0, 0, EventType::RequestBegin, 0},
+        {10'000'000ULL, sym_id, 1, EventType::FuncBegin, 0},
+        {130'000'000ULL, sym_id, 1, EventType::FuncEnd, 0},
+        {200'000'000ULL, 0, 0, EventType::RequestEnd, 0},
+    };
+    td.header.symbol_count = static_cast<uint32_t>(syms.size());
+    td.header.event_count = static_cast<uint32_t>(td.events.size());
+    td.queries = rt.queries();
+
+    std::vector<uint8_t> encoded;
+    CHECK(serialize_trace(td.header, td.method, td.uri, syms, td.events, encoded, td.queries));
+    TraceData decoded;
+    CHECK(deserialize_trace(encoded, decoded));
+    CHECK(decoded.header.version == kTraceFormatVersion);
+    CHECK(decoded.queries.size() == 3);
+    CHECK(query_driver(decoded.queries[0].flags) == QueryDriver::PgSQL);
+    CHECK((decoded.queries[0].flags & kAsync) != 0);
+    CHECK(decoded.queries[1].op == QueryOp::AsyncQueryParams);
+    CHECK(decoded.queries[2].op == QueryOp::AsyncExecute);
+
+    // 4. Parallel async wall-clock vs sum & concurrency
+    const AnalysisResult an = analyze_trace(decoded);
+    CHECK(an.query_analysis.total_queries == 3);
+    CHECK(an.query_analysis.async_queries == 3);
+    CHECK(an.query_analysis.total_query_ns == 210'000'000ULL);
+    CHECK(an.query_analysis.query_wall_ns == 130'000'000ULL);  // [10ms..140ms] union
+    CHECK(an.query_analysis.max_concurrency == 2);
+
+    // Back-to-back sequential queries: max_concurrency must be 1
+    std::vector<QueryRecord> seq_qs;
+    seq_qs.push_back({0, 50'000'000ULL, 10, QueryOp::Query, kPg, "SELECT 1", "/a.php", "f"});
+    seq_qs.push_back({50'000'000ULL, 50'000'000ULL, 11, QueryOp::Query, kPg, "SELECT 2", "/a.php", "f"});
+    const QueryAnalysis seq_qa = analyze_queries(seq_qs);
+    CHECK(seq_qa.async_queries == 0);
+    CHECK(seq_qa.total_query_ns == 100'000'000ULL);
+    CHECK(seq_qa.query_wall_ns == 100'000'000ULL);
+    CHECK(seq_qa.max_concurrency == 1);
+
+    // 5. Diagnosis: concurrent async SQL does NOT hide PHP compute hotspot (120ms out of 200ms = 60%)
+    const DiagnosisResult diag = diagnose_trace(decoded, an);
+    bool found_php_hotspot = false;
+    bool found_sql_err = false;
+    for (const auto& d : diag.diagnostics) {
+        if (d.rule_id == "php.high_self_time") found_php_hotspot = true;
+        if (d.rule_id == "db.sql_error") found_sql_err = true;
+    }
+    CHECK(found_php_hotspot);
+    CHECK(found_sql_err);
+
+    // 6. Compare: sequential (200ms wall) -> parallel async (120ms wall, same 200ms sum)
+    TraceData base_td = decoded;
+    base_td.queries.clear();
+    base_td.queries.push_back(
+        {10'000'000ULL, 100'000'000ULL, 20, QueryOp::Query, kPg, "SELECT * FROM users WHERE id = $1", "/app/pg.php", "loadOrders"});
+    base_td.queries.push_back(
+        {110'000'000ULL, 100'000'000ULL, 25, QueryOp::QueryParams, kPg, "SELECT * FROM orders WHERE user_id = $1", "/app/pg.php", "loadOrders"});
+    TraceData par_td = decoded;
+    par_td.queries.resize(2);  // [10..110ms] and [30..130ms] -> wall=120ms, sum=200ms
+    const AnalysisResult base_an = analyze_trace(base_td);
+    const AnalysisResult par_an = analyze_trace(par_td);
+    const CompareResult cmp = compare_traces(base_td, base_an, par_td, par_an);
+    CHECK(cmp.delta_total_query_ns == 0);
+    CHECK(cmp.delta_query_wall_ns == -80'000'000LL);
+    CHECK(!cmp.queries.empty());
+    CHECK(cmp.queries[0].driver == "pgsql");
+
+    // 7. OTLP export: PgSQL async -> db.system=postgresql + inspector.db.async=true
+    const std::string otlp = export_trace_to_otlp_json(decoded, an);
+    CHECK(otlp.find("\"db.system\",\"value\":{\"stringValue\":\"postgresql\"}") != std::string::npos);
+    CHECK(otlp.find("\"inspector.db.async\",\"value\":{\"boolValue\":true}") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -6578,6 +6734,7 @@ int main() {
     test_alloc_tracking_side_buffer_and_runtime();
     test_alloc_v9_codec_analyzer_diagnosis_compare_and_assertions();
     test_otel_exporter_ck28_1();
+    test_pgsql_and_async_sql_ck29_1();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }

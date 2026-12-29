@@ -671,6 +671,8 @@ CompareResult compare_traces(const TraceData& base_trace,
                                           base_analysis.query_analysis.total_queries);
     res.delta_total_query_ns = signed_diff(target_analysis.query_analysis.total_query_ns,
                                            base_analysis.query_analysis.total_query_ns);
+    res.delta_query_wall_ns = signed_diff(target_analysis.query_analysis.query_wall_ns,
+                                          base_analysis.query_analysis.query_wall_ns);
     res.delta_duplicate_queries = signed_diff(target_analysis.query_analysis.duplicate_queries,
                                               base_analysis.query_analysis.duplicate_queries);
     res.delta_n_plus_one_groups = signed_diff(target_analysis.query_analysis.n_plus_one_groups,
@@ -897,7 +899,8 @@ CompareResult compare_traces(const TraceData& base_trace,
         row.fingerprint = meta->fingerprint;
         const bool has_pdo = (b != nullptr && b->has_pdo) || (t != nullptr && t->has_pdo);
         const bool has_mysqli = (b != nullptr && b->has_mysqli) || (t != nullptr && t->has_mysqli);
-        row.driver = query_group_driver_str(has_pdo, has_mysqli);
+        const bool has_pgsql = (b != nullptr && b->has_pgsql) || (t != nullptr && t->has_pgsql);
+        row.driver = query_group_driver_str(has_pdo, has_mysqli, has_pgsql);
         row.origin_file = meta->origin_file;
         row.origin_line = meta->origin_line;
         row.origin_func = meta->origin_func;

@@ -292,6 +292,7 @@ struct CompareResult {
     int64_t delta_total_calls = 0;
     int64_t delta_total_queries = 0;
     int64_t delta_total_query_ns = 0;
+    int64_t delta_query_wall_ns = 0;
     int64_t delta_duplicate_queries = 0;
     int64_t delta_n_plus_one_groups = 0;
     int64_t delta_query_errors = 0;

@@ -356,8 +356,11 @@ bool http_is_mutating(std::string_view method) noexcept {
            str_ieq(method, "delete");
 }
 
-bool is_curl_async_wait_symbol(std::string_view name) noexcept {
-    return str_ieq(name, "curl_multi_select") || str_ieq(name, "curl_multi_exec");
+bool is_async_wait_symbol(std::string_view name) noexcept {
+    return str_ieq(name, "curl_multi_select") || str_ieq(name, "curl_multi_exec") ||
+           str_ieq(name, "mysqli::poll") || str_ieq(name, "mysqli_poll") ||
+           str_ieq(name, "mysqli::reap_async_query") || str_ieq(name, "mysqli_reap_async_query") ||
+           str_ieq(name, "pg_get_result");
 }
 
 // Reconstruct per-fiber active wall intervals from FiberSwitch events so I/O subtraction
@@ -591,13 +594,23 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
     const uint64_t request_wall_ns = resolve_request_wall_ns(trace, analysis);
 
     std::vector<Interval> db_ivs;
+    std::vector<Interval> sync_db_ivs;
+    std::vector<Interval> async_db_ivs;
     db_ivs.reserve(trace.queries.size());
     for (const auto& q : trace.queries) {
         if (q.duration_ns > 0) {
-            db_ivs.push_back(Interval{q.start_ns, q.start_ns + q.duration_ns});
+            const Interval iv{q.start_ns, q.start_ns + q.duration_ns};
+            db_ivs.push_back(iv);
+            if ((q.flags & static_cast<uint8_t>(QueryFlags::Async)) != 0) {
+                async_db_ivs.push_back(iv);
+            } else {
+                sync_db_ivs.push_back(iv);
+            }
         }
     }
     const auto db_merged = merge_intervals(std::move(db_ivs));
+    const auto sync_db_merged = merge_intervals(std::move(sync_db_ivs));
+    const auto async_db_merged = merge_intervals(std::move(async_db_ivs));
     const uint64_t db_wall_ns = std::min(request_wall_ns, sum_intervals(db_merged));
 
     std::vector<Interval> http_ivs;
@@ -641,14 +654,15 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
     io_all.insert(io_all.end(), redis_merged.begin(), redis_merged.end());
     const auto io_merged = merge_intervals(std::move(io_all));
 
-    // Blocking I/O only (SQL + synchronous HTTP + Redis): async HTTP transfers run in the
-    // background and must NOT be subtracted from concurrent userland PHP compute nodes.
+    // Blocking I/O only (synchronous SQL + synchronous HTTP + Redis): async SQL and async HTTP
+    // run in the background and must NOT be subtracted from concurrent userland PHP compute nodes.
     std::vector<Interval> blocking_all;
-    blocking_all.reserve(db_merged.size() + sync_http_merged.size() + redis_merged.size());
-    blocking_all.insert(blocking_all.end(), db_merged.begin(), db_merged.end());
+    blocking_all.reserve(sync_db_merged.size() + sync_http_merged.size() + redis_merged.size());
+    blocking_all.insert(blocking_all.end(), sync_db_merged.begin(), sync_db_merged.end());
     blocking_all.insert(blocking_all.end(), sync_http_merged.begin(), sync_http_merged.end());
     blocking_all.insert(blocking_all.end(), redis_merged.begin(), redis_merged.end());
     const auto blocking_io_merged = merge_intervals(std::move(blocking_all));
+    const bool has_async_io = !async_http_merged.empty() || !async_db_merged.empty();
 
     const uint64_t io_union_ns = std::min(request_wall_ns, sum_intervals(io_merged));
     const uint64_t io_sum_wall_ns = db_wall_ns + http_wall_ns + redis_wall_ns;
@@ -757,14 +771,18 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
     const auto driver_for = [&](const std::vector<uint32_t>& indices) {
         bool pdo = false;
         bool mysqli = false;
+        bool pgsql = false;
         for (uint32_t i : indices) {
-            if ((trace.queries[i].flags & static_cast<uint8_t>(QueryFlags::DriverMySQLi)) != 0) {
+            const QueryDriver drv = query_driver(trace.queries[i].flags);
+            if (drv == QueryDriver::PgSQL) {
+                pgsql = true;
+            } else if (drv == QueryDriver::MySQLi) {
                 mysqli = true;
             } else {
                 pdo = true;
             }
         }
-        return query_group_driver_str(pdo, mysqli);
+        return query_group_driver_str(pdo, mysqli, pgsql);
     };
     std::unordered_map<std::string, QueryGroupBucket> query_buckets;
     std::unordered_map<std::string, std::vector<uint32_t>> queries_by_fp;
@@ -992,6 +1010,7 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
         std::vector<Interval> ivs;
         bool has_pdo = false;
         bool has_mysqli = false;
+        bool has_pgsql = false;
         for (uint32_t qi : all_idx) {
             if (query_covered_by_n1[qi] || query_covered_by_dup[qi]) {
                 continue;
@@ -1005,7 +1024,10 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
             if (q.duration_ns > 0) {
                 ivs.push_back(Interval{q.start_ns, q.start_ns + q.duration_ns});
             }
-            if ((q.flags & static_cast<uint8_t>(QueryFlags::DriverMySQLi)) != 0) {
+            const QueryDriver drv = query_driver(q.flags);
+            if (drv == QueryDriver::PgSQL) {
+                has_pgsql = true;
+            } else if (drv == QueryDriver::MySQLi) {
                 has_mysqli = true;
             } else {
                 has_pdo = true;
@@ -1020,7 +1042,7 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
             continue;
         }
         const auto& first_q = trace.queries[uncovered[0]];
-        const char* driver = query_group_driver_str(has_pdo, has_mysqli);
+        const char* driver = query_group_driver_str(has_pdo, has_mysqli, has_pgsql);
         const bool is_write = sql_is_write(fp);
         const uint32_t score = std::max<uint32_t>(
             20U,
@@ -1644,15 +1666,15 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
         const auto* sym = symbols.get(node.symbol_id);
         const bool is_async_wait_fn =
             ((node.flags & static_cast<uint8_t>(EventFlags::Internal)) != 0) && sym != nullptr &&
-            is_curl_async_wait_symbol(sym->name);
-        // Subtract blocking I/O (SQL + sync HTTP) from normal PHP nodes, and full I/O from
-        // internal curl_multi_select / curl_multi_exec wait frames in deep mode.
+            is_async_wait_symbol(sym->name);
+        // Subtract blocking I/O (sync SQL + sync HTTP + Redis) from normal PHP nodes, and full
+        // I/O from internal async wait frames (curl_multi_*, mysqli_poll/reap, pg_get_result).
         const auto& sub_ivs = is_async_wait_fn ? io_merged : blocking_io_merged;
         const uint64_t dir_io =
             compute_direct_io_ns(node, analysis.nodes, sub_ivs, fiber_active, has_fiber_switches);
         node_adj_self_ns[i] = node.observed_self_ns - dir_io;
 
-        if (!is_async_wait_fn && !async_http_merged.empty()) {
+        if (!is_async_wait_fn && has_async_io) {
             // Only async overlap within adjusted self time belongs in its evidence.
             const uint64_t all_io = compute_direct_io_ns(
                 node, analysis.nodes, io_merged, fiber_active, has_fiber_switches);
@@ -3153,14 +3175,18 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
     };
 
     auto php_headline = [&]() -> std::string {
-        if (!async_http_merged.empty()) {
+        if (has_async_io) {
             for (const auto& finding : result.diagnostics) {
                 if (finding.category != DiagnosticCategory::Php) continue;
                 sum.confidence = std::min(sum.confidence, finding.confidence);
                 if (is_always_on && finding.confidence == DiagnosticConfidence::Low) {
-                    return "PHP wall time may include async HTTP waits. Check deep mode.";
+                    return !async_http_merged.empty() && async_db_merged.empty()
+                               ? "PHP wall time may include async HTTP waits. Check deep mode."
+                               : "PHP wall time may include async I/O waits. Check deep mode.";
                 }
-                return finding.title + " (async HTTP measured separately)";
+                return !async_http_merged.empty() && async_db_merged.empty()
+                           ? finding.title + " (async HTTP measured separately)"
+                           : finding.title + " (async I/O measured separately)";
             }
         }
         return "PHP/non-I/O execution bottleneck (" + fmt_pct(bd.php_other_pct) +

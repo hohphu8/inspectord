@@ -59,6 +59,94 @@ static bool g_mysqli_stmts_init = false;
 static HashTable g_mysqli_multi_batches;
 static bool g_mysqli_multi_batches_init = false;
 static uint32_t g_next_mysqli_batch_id = 1;
+typedef struct inspector_mysqli_async_entry_t {
+    uint64_t start_ns;
+    char *sql;
+    size_t sql_len;
+    char *origin_file;
+    size_t origin_file_len;
+    uint32_t origin_line;
+    char *origin_func;
+    size_t origin_func_len;
+    bool finalized;
+} inspector_mysqli_async_entry_t;
+static HashTable g_mysqli_async_pending;
+static bool g_mysqli_async_pending_init = false;
+typedef struct inspector_mysqli_reap_frame_t {
+    const zend_execute_data *ex;
+    inspector_mysqli_async_entry_t *entry;
+} inspector_mysqli_reap_frame_t;
+static inspector_mysqli_reap_frame_t *g_mysqli_reap_frames = NULL;
+static size_t g_mysqli_reap_depth = 0;
+static size_t g_mysqli_reap_cap = 0;
+
+typedef struct inspector_pgsql_async_entry_t {
+    uint64_t start_ns;
+    uint8_t op;
+    char *sql;
+    size_t sql_len;
+    char *stmt_name;
+    size_t stmt_name_len;
+    char *origin_file;
+    size_t origin_file_len;
+    uint32_t origin_line;
+    char *origin_func;
+    size_t origin_func_len;
+    struct inspector_pgsql_async_entry_t *next;
+} inspector_pgsql_async_entry_t;
+typedef struct inspector_pgsql_conn_t {
+    zend_ulong wkey;
+    HashTable stmts; /* persistent HashTable: stmt_name -> malloc'd char* sql */
+    inspector_pgsql_async_entry_t *async_head;
+    inspector_pgsql_async_entry_t *async_tail;
+    size_t async_count;
+    int64_t last_reaped_qidx;
+    uint64_t dispatch_id;
+    char *batch_sql;
+    const char *batch_cursor;
+    bool finalizing_clear;
+} inspector_pgsql_conn_t;
+enum {
+    INSPECTOR_PG_FRAME_SYNC_QUERY = 0,
+    INSPECTOR_PG_FRAME_SYNC_PREPARE = 1,
+    INSPECTOR_PG_FRAME_SYNC_EXECUTE = 2,
+    INSPECTOR_PG_FRAME_ASYNC_SEND = 3,
+    INSPECTOR_PG_FRAME_GET_RESULT = 4,
+    INSPECTOR_PG_FRAME_CLOSE = 5,
+};
+typedef struct inspector_pgsql_frame_t {
+    const zend_execute_data *ex;
+    zend_object *conn_obj;
+    uint8_t kind;
+    uint8_t op;
+    uint32_t sql_arg_num;
+    uint32_t name_arg_num;
+    bool deferred_sql;
+    bool deferred_name;
+    bool has_conn_arg;
+    uint64_t dispatch_id;
+    uint64_t start_ns;
+    char *sql;
+    size_t sql_len;
+    char *stmt_name;
+    size_t stmt_name_len;
+    char *origin_file;
+    size_t origin_file_len;
+    uint32_t origin_line;
+    char *origin_func;
+    size_t origin_func_len;
+} inspector_pgsql_frame_t;
+static HashTable g_pgsql_conns;
+static bool g_pgsql_conns_init = false;
+static zend_ulong g_pgsql_default_conn_wkey = 0;
+static HashTable g_pgsql_fallback_stmts;
+static bool g_pgsql_fallback_stmts_init = false;
+static inspector_pgsql_frame_t *g_pgsql_frames = NULL;
+static size_t g_pgsql_frame_depth = 0;
+static size_t g_pgsql_frame_cap = 0;
+static bool g_pgsql_consts_loaded = false;
+static zend_long g_pgsql_fatal_error = 7;
+static zend_long g_pgsql_bad_response = 5;
 static HashTable g_redis_conns;
 static bool g_redis_conns_init = false;
 typedef struct inspector_redis_queued_select_t {
@@ -135,6 +223,15 @@ typedef struct inspector_mysqli_direct_frame_t {
     uint8_t op;
     uint32_t sql_arg_num;
     bool deferred_sql;
+    bool is_async;
+    uint64_t async_start_ns;
+    char *async_sql;
+    size_t async_sql_len;
+    char *async_origin_file;
+    size_t async_origin_file_len;
+    uint32_t async_origin_line;
+    char *async_origin_func;
+    size_t async_origin_func_len;
 } inspector_mysqli_direct_frame_t;
 static inspector_mysqli_direct_frame_t *g_mysqli_direct_frames = NULL;
 static size_t g_mysqli_direct_depth = 0;
@@ -352,8 +449,251 @@ static void inspector_clear_vendor_curl_cbs(void)
     g_vendor_curl_cbs_init = false;
 }
 
+static char *inspector_dup_cstr(const char *s, size_t len)
+{
+    if (s == NULL || len == 0) {
+        return NULL;
+    }
+    char *copy = (char *)malloc(len + 1);
+    if (copy == NULL) {
+        return NULL;
+    }
+    memcpy(copy, s, len);
+    copy[len] = '\0';
+    return copy;
+}
+
+/* Retain only the SQL prefix the runtime can actually serialize. */
+static size_t inspector_sql_capture_len(size_t n)
+{
+    return n > INSPECTOR_MAX_SQL_BYTES ? INSPECTOR_MAX_SQL_BYTES : n;
+}
+
+static void inspector_free_cstr_ptr_dtor(zval *zv)
+{
+    if (Z_TYPE_P(zv) == IS_PTR && Z_PTR_P(zv) != NULL) {
+        free(Z_PTR_P(zv));
+        Z_PTR_P(zv) = NULL;
+    }
+}
+
+static void inspector_mysqli_async_entry_free(inspector_mysqli_async_entry_t *entry)
+{
+    if (entry == NULL) {
+        return;
+    }
+    free(entry->sql);
+    free(entry->origin_file);
+    free(entry->origin_func);
+    free(entry);
+}
+
+static void inspector_mysqli_async_finalize_entry(inspector_mysqli_async_entry_t *entry, bool is_error)
+{
+    if (entry == NULL || entry->finalized) {
+        return;
+    }
+    entry->finalized = true;
+    if (entry->sql != NULL && entry->sql_len > 0) {
+        const uint64_t end_ns = inspector_bridge_current_request_offset_ns();
+        uint8_t flags = INSPECTOR_QUERY_FLAG_MYSQLI | INSPECTOR_QUERY_FLAG_ASYNC;
+        if (is_error) {
+            flags |= INSPECTOR_QUERY_FLAG_ERROR;
+        }
+        (void)inspector_bridge_record_query(entry->start_ns,
+                                            end_ns,
+                                            INSPECTOR_QUERY_OP_ASYNC_QUERY,
+                                            entry->sql,
+                                            entry->sql_len,
+                                            entry->origin_file,
+                                            entry->origin_file_len,
+                                            entry->origin_line,
+                                            entry->origin_func,
+                                            entry->origin_func_len,
+                                            flags);
+    }
+}
+
+static void inspector_mysqli_async_entry_dtor(zval *zv)
+{
+    if (Z_TYPE_P(zv) == IS_PTR && Z_PTR_P(zv) != NULL) {
+        inspector_mysqli_async_entry_t *entry = (inspector_mysqli_async_entry_t *)Z_PTR_P(zv);
+        if (!entry->finalized && g_req_active) {
+            inspector_mysqli_async_finalize_entry(entry, false);
+        }
+        inspector_mysqli_async_entry_free(entry);
+        Z_PTR_P(zv) = NULL;
+    }
+}
+
+static void inspector_mysqli_async_finalize_obj(zend_object *db_obj, bool is_error)
+{
+    if (!g_mysqli_async_pending_init || db_obj == NULL) {
+        return;
+    }
+    zval *existing =
+        zend_hash_index_find(&g_mysqli_async_pending, zend_object_to_weakref_key(db_obj));
+    if (existing != NULL && Z_TYPE_P(existing) == IS_PTR && Z_PTR_P(existing) != NULL) {
+        inspector_mysqli_async_entry_t *entry = (inspector_mysqli_async_entry_t *)Z_PTR_P(existing);
+        inspector_mysqli_async_finalize_entry(entry, is_error);
+        zend_weakrefs_hash_del(&g_mysqli_async_pending, db_obj);
+    }
+}
+
+static void inspector_clear_mysqli_async_pending(bool finalize)
+{
+    if (!g_mysqli_async_pending_init) {
+        return;
+    }
+    zend_ulong obj_key;
+    zval *zv;
+    ZEND_HASH_FOREACH_NUM_KEY_VAL(&g_mysqli_async_pending, obj_key, zv) {
+        if (Z_TYPE_P(zv) == IS_PTR && Z_PTR_P(zv) != NULL) {
+            inspector_mysqli_async_entry_t *entry = (inspector_mysqli_async_entry_t *)Z_PTR_P(zv);
+            if (finalize) {
+                inspector_mysqli_async_finalize_entry(entry, false);
+            } else {
+                entry->finalized = true;
+            }
+        }
+        zend_weakrefs_hash_del(&g_mysqli_async_pending, zend_weakref_key_to_object(obj_key));
+    } ZEND_HASH_FOREACH_END();
+    zend_hash_destroy(&g_mysqli_async_pending);
+    g_mysqli_async_pending_init = false;
+}
+
+static void inspector_clear_mysqli_reap_stack(void)
+{
+    for (size_t i = 0; i < g_mysqli_reap_depth; ++i) {
+        if (g_mysqli_reap_frames[i].entry != NULL) {
+            inspector_mysqli_async_entry_free(g_mysqli_reap_frames[i].entry);
+            g_mysqli_reap_frames[i].entry = NULL;
+        }
+        g_mysqli_reap_frames[i].ex = NULL;
+    }
+    g_mysqli_reap_depth = 0;
+}
+
+static void inspector_pgsql_async_entry_free(inspector_pgsql_async_entry_t *entry)
+{
+    if (entry == NULL) {
+        return;
+    }
+    free(entry->sql);
+    free(entry->stmt_name);
+    free(entry->origin_file);
+    free(entry->origin_func);
+    free(entry);
+}
+
+static void inspector_pgsql_conn_drain_async(inspector_pgsql_conn_t *conn,
+                                             bool finalize,
+                                             bool is_error)
+{
+    if (conn == NULL) {
+        return;
+    }
+    free(conn->batch_sql);
+    conn->batch_sql = NULL;
+    conn->batch_cursor = NULL;
+    inspector_pgsql_async_entry_t *cur = conn->async_head;
+    conn->async_head = NULL;
+    conn->async_tail = NULL;
+    conn->async_count = 0;
+    conn->last_reaped_qidx = -1;
+    while (cur != NULL) {
+        inspector_pgsql_async_entry_t *next = cur->next;
+        if (finalize && cur->sql != NULL && cur->sql_len > 0 &&
+            (cur->op != INSPECTOR_QUERY_OP_ASYNC_PREPARE || is_error)) {
+            const uint64_t end_ns = inspector_bridge_current_request_offset_ns();
+            uint8_t flags = INSPECTOR_QUERY_FLAG_PGSQL | INSPECTOR_QUERY_FLAG_ASYNC;
+            if (is_error) {
+                flags |= INSPECTOR_QUERY_FLAG_ERROR;
+            }
+            (void)inspector_bridge_record_query(cur->start_ns,
+                                                end_ns,
+                                                cur->op,
+                                                cur->sql,
+                                                cur->sql_len,
+                                                cur->origin_file,
+                                                cur->origin_file_len,
+                                                cur->origin_line,
+                                                cur->origin_func,
+                                                cur->origin_func_len,
+                                                flags);
+        }
+        inspector_pgsql_async_entry_free(cur);
+        cur = next;
+    }
+}
+
+static void inspector_pgsql_conn_dtor(zval *zv)
+{
+    if (Z_TYPE_P(zv) == IS_PTR && Z_PTR_P(zv) != NULL) {
+        inspector_pgsql_conn_t *conn = (inspector_pgsql_conn_t *)Z_PTR_P(zv);
+        if (g_pgsql_default_conn_wkey == conn->wkey) {
+            g_pgsql_default_conn_wkey = 0;
+        }
+        inspector_pgsql_conn_drain_async(conn, !conn->finalizing_clear && g_req_active, false);
+        zend_hash_destroy(&conn->stmts);
+        free(conn);
+        Z_PTR_P(zv) = NULL;
+    }
+}
+
+static void inspector_clear_pgsql_conns(bool finalize)
+{
+    g_pgsql_default_conn_wkey = 0;
+    if (g_pgsql_conns_init) {
+        zend_ulong obj_key;
+        zval *zv;
+        ZEND_HASH_FOREACH_NUM_KEY_VAL(&g_pgsql_conns, obj_key, zv) {
+            if (Z_TYPE_P(zv) == IS_PTR && Z_PTR_P(zv) != NULL) {
+                inspector_pgsql_conn_t *conn = (inspector_pgsql_conn_t *)Z_PTR_P(zv);
+                conn->finalizing_clear = true;
+                inspector_pgsql_conn_drain_async(conn, finalize, false);
+            }
+            zend_weakrefs_hash_del(&g_pgsql_conns, zend_weakref_key_to_object(obj_key));
+        } ZEND_HASH_FOREACH_END();
+        zend_hash_destroy(&g_pgsql_conns);
+        g_pgsql_conns_init = false;
+    }
+    if (g_pgsql_fallback_stmts_init) {
+        zend_hash_destroy(&g_pgsql_fallback_stmts);
+        g_pgsql_fallback_stmts_init = false;
+    }
+}
+
+static void inspector_pgsql_frame_free_fields(inspector_pgsql_frame_t *f)
+{
+    free(f->sql);
+    free(f->stmt_name);
+    free(f->origin_file);
+    free(f->origin_func);
+    f->sql = NULL;
+    f->stmt_name = NULL;
+    f->origin_file = NULL;
+    f->origin_func = NULL;
+}
+
+static void inspector_clear_pgsql_frames(void)
+{
+    for (size_t i = 0; i < g_pgsql_frame_depth; ++i) {
+        inspector_pgsql_frame_free_fields(&g_pgsql_frames[i]);
+    }
+    g_pgsql_frame_depth = 0;
+}
+
 static void inspector_clear_mysqli_direct_stack(void)
 {
+    for (size_t i = 0; i < g_mysqli_direct_depth; ++i) {
+        free(g_mysqli_direct_frames[i].async_sql);
+        free(g_mysqli_direct_frames[i].async_origin_file);
+        free(g_mysqli_direct_frames[i].async_origin_func);
+        g_mysqli_direct_frames[i].async_sql = NULL;
+        g_mysqli_direct_frames[i].async_origin_file = NULL;
+        g_mysqli_direct_frames[i].async_origin_func = NULL;
+    }
     g_mysqli_direct_depth = 0;
 }
 
@@ -383,6 +723,8 @@ static void inspector_free_mysqli_frame_buffers(void)
     inspector_clear_mysqli_direct_stack();
     inspector_clear_mysqli_prep_stack();
     inspector_clear_mysqli_next_res_stack();
+    inspector_clear_mysqli_reap_stack();
+    inspector_clear_pgsql_frames();
     free(g_mysqli_direct_frames);
     g_mysqli_direct_frames = NULL;
     g_mysqli_direct_cap = 0;
@@ -392,6 +734,12 @@ static void inspector_free_mysqli_frame_buffers(void)
     free(g_mysqli_next_res_frames);
     g_mysqli_next_res_frames = NULL;
     g_mysqli_next_res_cap = 0;
+    free(g_mysqli_reap_frames);
+    g_mysqli_reap_frames = NULL;
+    g_mysqli_reap_cap = 0;
+    free(g_pgsql_frames);
+    g_pgsql_frames = NULL;
+    g_pgsql_frame_cap = 0;
 }
 
 static void inspector_clear_mysqli_stmts(void)
@@ -763,7 +1111,9 @@ static bool inspector_cstr_ieq(const char *a, size_t a_len, const char *lit)
     for (size_t i = 0; i < lit_len; ++i) {
         char ca = a[i];
         if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + ('a' - 'A'));
-        if (ca != lit[i]) return false;
+        char cb = lit[i];
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + ('a' - 'A'));
+        if (ca != cb) return false;
     }
     return true;
 }
@@ -2281,7 +2631,16 @@ static bool inspector_mysqli_direct_push(zend_execute_data *ex,
                                          zend_object *db_obj,
                                          uint8_t op,
                                          uint32_t sql_arg_num,
-                                         bool deferred_sql)
+                                         bool deferred_sql,
+                                         bool is_async,
+                                         uint64_t async_start_ns,
+                                         const char *async_sql,
+                                         size_t async_sql_len,
+                                         const char *origin_file,
+                                         size_t origin_file_len,
+                                         uint32_t origin_line,
+                                         const char *origin_func,
+                                         size_t origin_func_len)
 {
     if (g_mysqli_direct_depth == g_mysqli_direct_cap) {
         const size_t new_cap = (g_mysqli_direct_cap == 0) ? 32 : g_mysqli_direct_cap * 2;
@@ -2293,11 +2652,30 @@ static bool inspector_mysqli_direct_push(zend_execute_data *ex,
         g_mysqli_direct_frames = next;
         g_mysqli_direct_cap = new_cap;
     }
-    g_mysqli_direct_frames[g_mysqli_direct_depth].ex = ex;
-    g_mysqli_direct_frames[g_mysqli_direct_depth].db_obj = db_obj;
-    g_mysqli_direct_frames[g_mysqli_direct_depth].op = op;
-    g_mysqli_direct_frames[g_mysqli_direct_depth].sql_arg_num = sql_arg_num;
-    g_mysqli_direct_frames[g_mysqli_direct_depth].deferred_sql = deferred_sql;
+    inspector_mysqli_direct_frame_t *f = &g_mysqli_direct_frames[g_mysqli_direct_depth];
+    memset(f, 0, sizeof(*f));
+    f->ex = ex;
+    f->db_obj = db_obj;
+    f->op = op;
+    f->sql_arg_num = sql_arg_num;
+    f->deferred_sql = deferred_sql;
+    f->is_async = is_async;
+    if (is_async) {
+        f->async_start_ns = async_start_ns;
+        if (async_sql != NULL && async_sql_len > 0) {
+            async_sql_len = inspector_sql_capture_len(async_sql_len);
+            f->async_sql = inspector_dup_cstr(async_sql, async_sql_len);
+            if (f->async_sql == NULL) {
+                return false;
+            }
+            f->async_sql_len = async_sql_len;
+        }
+        f->async_origin_file = inspector_dup_cstr(origin_file, origin_file_len);
+        f->async_origin_file_len = (f->async_origin_file != NULL) ? origin_file_len : 0;
+        f->async_origin_line = origin_line;
+        f->async_origin_func = inspector_dup_cstr(origin_func, origin_func_len);
+        f->async_origin_func_len = (f->async_origin_func != NULL) ? origin_func_len : 0;
+    }
     ++g_mysqli_direct_depth;
     return true;
 }
@@ -2317,12 +2695,46 @@ static bool inspector_mysqli_direct_pop(const zend_execute_data *ex,
     return false;
 }
 
+static bool inspector_mysqli_reap_push(const zend_execute_data *ex,
+                                       inspector_mysqli_async_entry_t *entry)
+{
+    if (g_mysqli_reap_depth == g_mysqli_reap_cap) {
+        const size_t new_cap = (g_mysqli_reap_cap == 0) ? 16 : g_mysqli_reap_cap * 2;
+        inspector_mysqli_reap_frame_t *next = (inspector_mysqli_reap_frame_t *)realloc(
+            g_mysqli_reap_frames, new_cap * sizeof(inspector_mysqli_reap_frame_t));
+        if (next == NULL) {
+            return false;
+        }
+        g_mysqli_reap_frames = next;
+        g_mysqli_reap_cap = new_cap;
+    }
+    g_mysqli_reap_frames[g_mysqli_reap_depth].ex = ex;
+    g_mysqli_reap_frames[g_mysqli_reap_depth].entry = entry;
+    ++g_mysqli_reap_depth;
+    return true;
+}
+
+static bool inspector_mysqli_reap_pop(const zend_execute_data *ex,
+                                      inspector_mysqli_async_entry_t **out_entry)
+{
+    for (size_t i = g_mysqli_reap_depth; i > 0; --i) {
+        const size_t idx = i - 1;
+        if (g_mysqli_reap_frames[idx].ex == ex) {
+            *out_entry = g_mysqli_reap_frames[idx].entry;
+            g_mysqli_reap_frames[idx] = g_mysqli_reap_frames[g_mysqli_reap_depth - 1];
+            --g_mysqli_reap_depth;
+            return true;
+        }
+    }
+    return false;
+}
+
 static void inspector_mysqli_direct_begin(zend_execute_data *ex,
                                           uint8_t op,
                                           uint32_t sql_arg_num,
                                           bool require_mysqli_arg1)
 {
-    if (UNEXPECTED(!g_req_active)) {
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
         return;
     }
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
@@ -2347,10 +2759,8 @@ static void inspector_mysqli_direct_begin(zend_execute_data *ex,
      * results so an intervening 2014/TypeError call cannot erase its late-error tracking. */
     inspector_mysqli_multi_clear_if_drained(db_obj);
 
-    /* MYSQLI_ASYNC + reap_async_query are deferred to a later checkpoint. */
-    if (op == INSPECTOR_QUERY_OP_QUERY && inspector_is_mysqli_async_mode(ex, sql_arg_num + 1)) {
-        return;
-    }
+    const bool is_async =
+        (op == INSPECTOR_QUERY_OP_QUERY && inspector_is_mysqli_async_mode(ex, sql_arg_num + 1));
 
     const char *sql = NULL;
     size_t sql_len = 0;
@@ -2374,7 +2784,41 @@ static void inspector_mysqli_direct_begin(zend_execute_data *ex,
     inspector_resolve_origin(
         ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
 
-    if (!inspector_mysqli_direct_push(ex, db_obj, op, sql_arg_num, deferred_sql)) {
+    if (is_async) {
+        const uint64_t start_ns = inspector_bridge_current_request_offset_ns();
+        if (!inspector_mysqli_direct_push(ex,
+                                          db_obj,
+                                          op,
+                                          sql_arg_num,
+                                          deferred_sql,
+                                          true,
+                                          start_ns,
+                                          sql,
+                                          sql_len,
+                                          origin_file,
+                                          origin_file_len,
+                                          origin_line,
+                                          func_buf,
+                                          func_len)) {
+            inspector_bridge_record_dropped_query();
+        }
+        return;
+    }
+
+    if (!inspector_mysqli_direct_push(ex,
+                                      db_obj,
+                                      op,
+                                      sql_arg_num,
+                                      deferred_sql,
+                                      false,
+                                      0,
+                                      NULL,
+                                      0,
+                                      NULL,
+                                      0,
+                                      0,
+                                      NULL,
+                                      0)) {
         inspector_bridge_record_dropped_query();
         return;
     }
@@ -2394,7 +2838,7 @@ static void inspector_mysqli_direct_begin(zend_execute_data *ex,
 
 static void inspector_on_mysqli_direct_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active)) {
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
         return;
     }
     inspector_mysqli_direct_frame_t frame = {0};
@@ -2407,6 +2851,78 @@ static void inspector_on_mysqli_direct_end(zend_execute_data *ex, zval *retval)
         if (Z_TYPE_P(rv) == IS_FALSE) {
             is_error = true;
         }
+    }
+
+    if (have_frame && frame.is_async) {
+        if (frame.deferred_sql && frame.async_sql == NULL) {
+            const char *resolved = NULL;
+            size_t resolved_len = 0;
+            if (inspector_extract_string_arg_at(ex, frame.sql_arg_num, &resolved, &resolved_len, NULL) &&
+                resolved_len > 0) {
+                resolved_len = inspector_sql_capture_len(resolved_len);
+                frame.async_sql = inspector_dup_cstr(resolved, resolved_len);
+                frame.async_sql_len = (frame.async_sql != NULL) ? resolved_len : 0;
+            }
+        }
+        if (is_error) {
+            if (frame.async_sql != NULL && frame.async_sql_len > 0) {
+                const uint64_t end_ns = inspector_bridge_current_request_offset_ns();
+                (void)inspector_bridge_record_query(
+                    frame.async_start_ns,
+                    end_ns,
+                    INSPECTOR_QUERY_OP_ASYNC_QUERY,
+                    frame.async_sql,
+                    frame.async_sql_len,
+                    frame.async_origin_file,
+                    frame.async_origin_file_len,
+                    frame.async_origin_line,
+                    frame.async_origin_func,
+                    frame.async_origin_func_len,
+                    INSPECTOR_QUERY_FLAG_MYSQLI | INSPECTOR_QUERY_FLAG_ASYNC |
+                        INSPECTOR_QUERY_FLAG_ERROR);
+            }
+            free(frame.async_sql);
+            free(frame.async_origin_file);
+            free(frame.async_origin_func);
+        } else if (frame.db_obj != NULL && frame.async_sql != NULL && frame.async_sql_len > 0 &&
+                   g_mysqli_async_pending_init) {
+            inspector_mysqli_multi_del(frame.db_obj);
+            inspector_mysqli_async_finalize_obj(frame.db_obj, false);
+            inspector_mysqli_async_entry_t *entry =
+                (inspector_mysqli_async_entry_t *)calloc(1, sizeof(*entry));
+            if (entry != NULL) {
+                entry->start_ns = frame.async_start_ns;
+                entry->sql = frame.async_sql;
+                entry->sql_len = frame.async_sql_len;
+                entry->origin_file = frame.async_origin_file;
+                entry->origin_file_len = frame.async_origin_file_len;
+                entry->origin_line = frame.async_origin_line;
+                entry->origin_func = frame.async_origin_func;
+                entry->origin_func_len = frame.async_origin_func_len;
+                entry->finalized = false;
+                zval zv;
+                ZVAL_PTR(&zv, entry);
+                if (zend_weakrefs_hash_add(&g_mysqli_async_pending, frame.db_obj, &zv) == NULL) {
+                    entry->finalized = true;
+                    inspector_mysqli_async_entry_free(entry);
+                    inspector_bridge_record_dropped_query();
+                }
+            } else {
+                free(frame.async_sql);
+                free(frame.async_origin_file);
+                free(frame.async_origin_func);
+                inspector_bridge_record_dropped_query();
+            }
+        } else {
+            free(frame.async_sql);
+            free(frame.async_origin_file);
+            free(frame.async_origin_func);
+        }
+
+        if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+            inspector_deep_fcall_end(ex, retval);
+        }
+        return;
     }
 
     bool cancel = false;
@@ -2426,6 +2942,7 @@ static void inspector_on_mysqli_direct_end(zend_execute_data *ex, zval *retval)
         (uintptr_t)ex, is_error, resolved_sql, resolved_sql_len, cancel);
 
     if (have_frame && frame.db_obj != NULL && !cancel && !is_error) {
+        inspector_mysqli_async_finalize_obj(frame.db_obj, false);
         if (frame.op == INSPECTOR_QUERY_OP_MULTI_QUERY) {
             /* Keep tracking next_result() even if the SQL record hit its cap. */
             const uint32_t idx = q_idx >= 0 ? (uint32_t)q_idx : UINT32_MAX;
@@ -2435,6 +2952,68 @@ static void inspector_on_mysqli_direct_end(zend_execute_data *ex, zval *retval)
         }
     }
 
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_mysqli_reap_begin_common(zend_execute_data *ex,
+                                               zend_object *db_obj,
+                                               uint32_t expected_args)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    if (!g_mysqli_async_pending_init || db_obj == NULL || ZEND_CALL_NUM_ARGS(ex) != expected_args) {
+        return;
+    }
+    zval *existing =
+        zend_hash_index_find(&g_mysqli_async_pending, zend_object_to_weakref_key(db_obj));
+    if (existing == NULL || Z_TYPE_P(existing) != IS_PTR || Z_PTR_P(existing) == NULL) {
+        return;
+    }
+    inspector_mysqli_async_entry_t *entry = (inspector_mysqli_async_entry_t *)Z_PTR_P(existing);
+    Z_PTR_P(existing) = NULL;
+    zend_weakrefs_hash_del(&g_mysqli_async_pending, db_obj);
+    if (!inspector_mysqli_reap_push(ex, entry)) {
+        inspector_mysqli_async_finalize_entry(entry, false);
+        inspector_mysqli_async_entry_free(entry);
+    }
+}
+
+static void inspector_on_mysqli_oop_reap_begin(zend_execute_data *ex)
+{
+    zend_object *db_obj = (Z_TYPE(ex->This) == IS_OBJECT) ? Z_OBJ(ex->This) : NULL;
+    inspector_mysqli_reap_begin_common(ex, db_obj, 0);
+}
+
+static void inspector_on_mysqli_proc_reap_begin(zend_execute_data *ex)
+{
+    zend_object *db_obj = inspector_extract_obj_arg_at(ex, 1, "mysqli");
+    inspector_mysqli_reap_begin_common(ex, db_obj, 1);
+}
+
+static void inspector_on_mysqli_reap_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    inspector_mysqli_async_entry_t *entry = NULL;
+    if (inspector_mysqli_reap_pop(ex, &entry) && entry != NULL) {
+        bool is_error = (EG(exception) != NULL);
+        if (!is_error && retval != NULL) {
+            zval *rv = retval;
+            ZVAL_DEREF(rv);
+            if (Z_TYPE_P(rv) == IS_FALSE) {
+                is_error = true;
+            }
+        }
+        inspector_mysqli_async_finalize_entry(entry, is_error);
+        inspector_mysqli_async_entry_free(entry);
+    }
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
@@ -2931,7 +3510,7 @@ static void inspector_on_mysqli_proc_next_result_end(zend_execute_data *ex, zval
 
 static void inspector_on_mysqli_oop_close_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active)) {
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
         return;
     }
     if (EG(exception) == NULL && Z_TYPE(ex->This) == IS_OBJECT && retval != NULL) {
@@ -2939,6 +3518,7 @@ static void inspector_on_mysqli_oop_close_end(zend_execute_data *ex, zval *retva
         ZVAL_DEREF(rv);
         if (Z_TYPE_P(rv) == IS_TRUE) {
             inspector_mysqli_multi_del(Z_OBJ(ex->This));
+            inspector_mysqli_async_finalize_obj(Z_OBJ(ex->This), false);
         }
     }
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
@@ -2948,7 +3528,7 @@ static void inspector_on_mysqli_oop_close_end(zend_execute_data *ex, zval *retva
 
 static void inspector_on_mysqli_proc_close_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!g_req_active)) {
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
         return;
     }
     if (EG(exception) == NULL && retval != NULL) {
@@ -2958,6 +3538,1220 @@ static void inspector_on_mysqli_proc_close_end(zend_execute_data *ex, zval *retv
             zend_object *db_obj = inspector_extract_obj_arg_at(ex, 1, "mysqli");
             if (db_obj != NULL) {
                 inspector_mysqli_multi_del(db_obj);
+                inspector_mysqli_async_finalize_obj(db_obj, false);
+            }
+        }
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+/* =========================================================================
+ * PostgreSQL native (ext/pgsql) hooks — zero libpq / ext/pgsql compile dep
+ * ========================================================================= */
+
+static inspector_pgsql_conn_t *inspector_pgsql_conn_find_by_wkey(zend_ulong wkey)
+{
+    if (!g_pgsql_conns_init || wkey == 0) {
+        return NULL;
+    }
+    zval *zv = zend_hash_index_find(&g_pgsql_conns, wkey);
+    if (zv != NULL && Z_TYPE_P(zv) == IS_PTR) {
+        return (inspector_pgsql_conn_t *)Z_PTR_P(zv);
+    }
+    return NULL;
+}
+
+static inspector_pgsql_conn_t *inspector_pgsql_conn_get_or_create(zend_object *conn_obj)
+{
+    if (!g_pgsql_conns_init || conn_obj == NULL) {
+        return NULL;
+    }
+    const zend_ulong wkey = zend_object_to_weakref_key(conn_obj);
+    inspector_pgsql_conn_t *existing = inspector_pgsql_conn_find_by_wkey(wkey);
+    if (existing != NULL) {
+        return existing;
+    }
+    inspector_pgsql_conn_t *conn = (inspector_pgsql_conn_t *)calloc(1, sizeof(*conn));
+    if (conn == NULL) {
+        return NULL;
+    }
+    conn->wkey = wkey;
+    conn->last_reaped_qidx = -1;
+    zend_hash_init(&conn->stmts, 8, NULL, inspector_free_cstr_ptr_dtor, 1);
+    zval zv;
+    ZVAL_PTR(&zv, conn);
+    if (zend_weakrefs_hash_add(&g_pgsql_conns, conn_obj, &zv) == NULL) {
+        zend_hash_destroy(&conn->stmts);
+        free(conn);
+        return NULL;
+    }
+    return conn;
+}
+
+static inspector_pgsql_conn_t *inspector_pgsql_resolve_conn(zend_object *conn_obj, bool create)
+{
+    if (conn_obj != NULL) {
+        return create ? inspector_pgsql_conn_get_or_create(conn_obj)
+                      : inspector_pgsql_conn_find_by_wkey(zend_object_to_weakref_key(conn_obj));
+    }
+    return inspector_pgsql_conn_find_by_wkey(g_pgsql_default_conn_wkey);
+}
+
+static void inspector_pgsql_stmt_set(inspector_pgsql_conn_t *conn,
+                                     const char *stmt_name,
+                                     size_t stmt_name_len,
+                                     const char *sql,
+                                     size_t sql_len)
+{
+    if (sql == NULL || sql_len == 0) {
+        return;
+    }
+    HashTable *ht = NULL;
+    if (conn != NULL) {
+        ht = &conn->stmts;
+    } else if (g_pgsql_fallback_stmts_init) {
+        ht = &g_pgsql_fallback_stmts;
+    } else {
+        return;
+    }
+    const char *k = (stmt_name != NULL) ? stmt_name : "";
+    if (zend_hash_num_elements(ht) >= 4096 &&
+        zend_hash_str_find_ptr(ht, k, stmt_name_len) == NULL) {
+        return;
+    }
+    char *copy = inspector_dup_cstr(sql, inspector_sql_capture_len(sql_len));
+    if (copy == NULL) {
+        return;
+    }
+    zend_hash_str_update_ptr(ht, k, stmt_name_len, copy);
+}
+
+static const char *inspector_pgsql_stmt_get(inspector_pgsql_conn_t *conn,
+                                            const char *stmt_name,
+                                            size_t stmt_name_len)
+{
+    const char *k = (stmt_name != NULL) ? stmt_name : "";
+    if (conn != NULL) {
+        const char *found = (const char *)zend_hash_str_find_ptr(&conn->stmts, k, stmt_name_len);
+        if (found != NULL) {
+            return found;
+        }
+    }
+    if (g_pgsql_fallback_stmts_init) {
+        return (const char *)zend_hash_str_find_ptr(&g_pgsql_fallback_stmts, k, stmt_name_len);
+    }
+    return NULL;
+}
+
+/* Comments may occur at any token boundary, including after an unquoted
+ * name. PostgreSQL supports nested block comments. */
+static const char *inspector_pg_skip_trivia(const char *s)
+{
+    for (;;) {
+        s += strspn(s, " \t\r\n\f\v");
+        if (s[0] == '-' && s[1] == '-') {
+            s += strcspn(s, "\r\n");
+        } else if (s[0] == '/' && s[1] == '*') {
+            size_t depth = 1;
+            s += 2;
+            while (depth && *s) {
+                if (s[0] == '/' && s[1] == '*') { ++depth; s += 2; }
+                else if (s[0] == '*' && s[1] == '/') { --depth; s += 2; }
+                else ++s;
+            }
+        } else {
+            return s;
+        }
+    }
+}
+
+static bool inspector_pg_ident(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 128;
+}
+
+/* Find a top-level separator without treating SQL text inside literals,
+ * identifiers, dollar quotes or comments as a command. */
+static const char *inspector_pg_next_statement(const char *start)
+{
+    const char *s = start;
+    while (*s) {
+        s = inspector_pg_skip_trivia(s);
+        if (!*s) break;
+        if (*s == ';') return s + 1;
+        if (*s == '\'' || *s == '"') {
+            char q = *s;
+            bool escape = q == '\'' && s > start && (s[-1] == 'E' || s[-1] == 'e') &&
+                          (s == start + 1 || !inspector_pg_ident((unsigned char)s[-2]));
+            ++s;
+            while (*s) {
+                if (escape && *s == '\\' && s[1]) { s += 2; continue; }
+                if (*s++ == q) {
+                    if (*s != q) break;
+                    ++s;
+                }
+            }
+            continue;
+        }
+        if (*s == '$' && (s == start || !inspector_pg_ident((unsigned char)s[-1])) &&
+            !(s[1] >= '0' && s[1] <= '9')) {
+            const char *end = s + 1;
+            while (*end != '$' && inspector_pg_ident((unsigned char)*end)) ++end;
+            if (*end == '$') {
+                size_t n = (size_t)(end - s + 1);
+                const char *close = end + 1;
+                while ((close = strchr(close, '$')) != NULL && strncmp(s, close, n) != 0) ++close;
+                if (close == NULL) return NULL;
+                s = close + n;
+                continue;
+            }
+        }
+        ++s;
+    }
+    return NULL;
+}
+
+static void inspector_pgsql_forget_statement(inspector_pgsql_conn_t *conn, const char *sql)
+{
+    bool discard = strncasecmp(sql, "DISCARD", 7) == 0;
+    size_t prefix = discard ? 7 : 10;
+    if (!discard && strncasecmp(sql, "DEALLOCATE", 10) != 0) return;
+    if (inspector_pg_ident((unsigned char)sql[prefix])) return;
+    sql = inspector_pg_skip_trivia(sql + prefix);
+    if (!discard && strncasecmp(sql, "PREPARE", 7) == 0 &&
+        !inspector_pg_ident((unsigned char)sql[7])) {
+        sql = inspector_pg_skip_trivia(sql + 7);
+    }
+    if (strncasecmp(sql, "ALL", 3) == 0 && !inspector_pg_ident((unsigned char)sql[3])) {
+        zend_hash_clean(&conn->stmts);
+        return;
+    }
+    if (discard) return;
+    char name[256];
+    size_t n = 0;
+    if (*sql == '"') {
+        ++sql;
+        while (*sql && n < sizeof(name)) {
+            if (*sql == '"') {
+                if (sql[1] != '"') break;
+                ++sql;
+            }
+            name[n++] = *sql++;
+        }
+        if (*sql != '"') return;
+    } else {
+        while (inspector_pg_ident((unsigned char)*sql) && n < sizeof(name)) {
+            char c = *sql++;
+            name[n++] = c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c;
+        }
+    }
+    if (n > 0 && n < sizeof(name)) zend_hash_str_del(&conn->stmts, name, n);
+}
+
+/* A successful sync call covers all statements. A pg_get_result call only
+ * confirms the next one. The returned cursor points into the owned SQL. */
+static const char *inspector_pg_apply_ddl(inspector_pgsql_conn_t *conn,
+                                           const char *sql, bool one_result)
+{
+    if (!sql || !zend_hash_num_elements(&conn->stmts)) return NULL;
+    for (;;) {
+        sql = inspector_pg_skip_trivia(sql);
+        if (*sql == ';') { ++sql; continue; }
+        if (!*sql) return NULL;
+        inspector_pgsql_forget_statement(conn, sql);
+        if (!zend_hash_num_elements(&conn->stmts) || !strchr(sql, ';')) return NULL;
+        sql = inspector_pg_next_statement(sql);
+        if (!sql || !*sql) return NULL;
+        if (one_result) return sql;
+    }
+}
+
+static size_t inspector_pgsql_format_fallback_exec_sql(const char *stmt_name,
+                                                       size_t stmt_name_len,
+                                                       char *buf,
+                                                       size_t buf_cap)
+{
+    if (stmt_name == NULL || stmt_name_len == 0) {
+        int n = snprintf(buf, buf_cap, "EXECUTE <unnamed>");
+        return (n > 0) ? ((size_t)n < buf_cap ? (size_t)n : buf_cap - 1) : 0;
+    }
+    size_t max_name = (buf_cap > 16) ? (buf_cap - 10) : 0;
+    size_t use_len = (stmt_name_len < max_name) ? stmt_name_len : max_name;
+    int n = snprintf(buf, buf_cap, "EXECUTE %.*s", (int)use_len, stmt_name);
+    return (n > 0) ? ((size_t)n < buf_cap ? (size_t)n : buf_cap - 1) : 0;
+}
+
+static bool inspector_pgsql_frame_push(const inspector_pgsql_frame_t *in)
+{
+    if (g_pgsql_frame_depth == g_pgsql_frame_cap) {
+        const size_t new_cap = (g_pgsql_frame_cap == 0) ? 16 : g_pgsql_frame_cap * 2;
+        inspector_pgsql_frame_t *next = (inspector_pgsql_frame_t *)realloc(
+            g_pgsql_frames, new_cap * sizeof(inspector_pgsql_frame_t));
+        if (next == NULL) {
+            return false;
+        }
+        g_pgsql_frames = next;
+        g_pgsql_frame_cap = new_cap;
+    }
+    g_pgsql_frames[g_pgsql_frame_depth] = *in;
+    if (in->kind == INSPECTOR_PG_FRAME_SYNC_QUERY ||
+        in->kind == INSPECTOR_PG_FRAME_SYNC_EXECUTE ||
+        in->kind == INSPECTOR_PG_FRAME_SYNC_PREPARE) {
+        inspector_pgsql_conn_t *conn = inspector_pgsql_resolve_conn(in->conn_obj, false);
+        g_pgsql_frames[g_pgsql_frame_depth].dispatch_id = conn ? conn->dispatch_id : 0;
+    }
+    ++g_pgsql_frame_depth;
+    return true;
+}
+
+static bool inspector_pgsql_frame_pop(const zend_execute_data *ex, inspector_pgsql_frame_t *out)
+{
+    for (size_t i = g_pgsql_frame_depth; i > 0; --i) {
+        const size_t idx = i - 1;
+        if (g_pgsql_frames[idx].ex == ex) {
+            *out = g_pgsql_frames[idx];
+            g_pgsql_frames[idx] = g_pgsql_frames[g_pgsql_frame_depth - 1];
+            --g_pgsql_frame_depth;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Pure in-memory probe of PGresult status via pg_result_status().
+ * Performs zero network I/O and never consumes results. */
+static bool inspector_pgsql_result_is_error(zval *res_zv)
+{
+    if (res_zv == NULL || Z_TYPE_P(res_zv) != IS_OBJECT) {
+        return false;
+    }
+    if (UNEXPECTED(!g_pgsql_consts_loaded)) {
+        zval *c_fatal =
+            zend_get_constant_str("PGSQL_FATAL_ERROR", sizeof("PGSQL_FATAL_ERROR") - 1);
+        if (c_fatal != NULL && Z_TYPE_P(c_fatal) == IS_LONG) {
+            g_pgsql_fatal_error = Z_LVAL_P(c_fatal);
+        }
+        zval *c_bad =
+            zend_get_constant_str("PGSQL_BAD_RESPONSE", sizeof("PGSQL_BAD_RESPONSE") - 1);
+        if (c_bad != NULL && Z_TYPE_P(c_bad) == IS_LONG) {
+            g_pgsql_bad_response = Z_LVAL_P(c_bad);
+        }
+        g_pgsql_consts_loaded = true;
+    }
+    zend_function *fn = zend_hash_str_find_ptr(
+        CG(function_table), "pg_result_status", sizeof("pg_result_status") - 1);
+    if (fn == NULL) {
+        return false;
+    }
+    zval arg;
+    ZVAL_COPY(&arg, res_zv);
+    zval status_rv;
+    ZVAL_UNDEF(&status_rv);
+
+    zend_object *saved_ex = EG(exception);
+    EG(exception) = NULL;
+    const bool prev_probe = g_in_internal_probe;
+    g_in_internal_probe = true;
+
+    zend_call_known_function(fn, NULL, NULL, &status_rv, 1, &arg, NULL);
+
+    g_in_internal_probe = prev_probe;
+    bool is_err = false;
+    if (EG(exception) != NULL) {
+        zend_clear_exception();
+    } else if (Z_TYPE(status_rv) == IS_LONG) {
+        const zend_long st = Z_LVAL(status_rv);
+        is_err = (st == g_pgsql_fatal_error || st == g_pgsql_bad_response);
+    }
+    EG(exception) = saved_ex;
+
+    if (Z_TYPE(status_rv) != IS_UNDEF) {
+        zval_ptr_dtor(&status_rv);
+    }
+    zval_ptr_dtor(&arg);
+    return is_err;
+}
+
+static void inspector_on_pg_connect_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+}
+
+static void inspector_on_pg_connect_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    if (EG(exception) == NULL && retval != NULL) {
+        zval *rv = retval;
+        ZVAL_DEREF(rv);
+        if (Z_TYPE_P(rv) == IS_OBJECT &&
+            inspector_is_class_or_subclass(Z_OBJCE_P(rv), "PgSql\\Connection")) {
+            zend_object *conn_obj = Z_OBJ_P(rv);
+            if (inspector_pgsql_conn_get_or_create(conn_obj) != NULL) {
+                g_pgsql_default_conn_wkey = zend_object_to_weakref_key(conn_obj);
+            }
+        }
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_on_pg_close_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    inspector_pgsql_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.ex = ex;
+    frame.kind = INSPECTOR_PG_FRAME_CLOSE;
+    frame.conn_obj = inspector_extract_obj_arg_at(ex, 1, "PgSql\\Connection");
+    frame.has_conn_arg = (frame.conn_obj != NULL);
+    (void)inspector_pgsql_frame_push(&frame);
+}
+
+static void inspector_on_pg_close_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    inspector_pgsql_frame_t frame = {0};
+    const bool have_frame = inspector_pgsql_frame_pop(ex, &frame);
+    if (have_frame && EG(exception) == NULL && retval != NULL) {
+        zval *rv = retval;
+        ZVAL_DEREF(rv);
+        if (Z_TYPE_P(rv) == IS_TRUE && g_pgsql_conns_init) {
+            zend_ulong wkey = frame.conn_obj != NULL ? zend_object_to_weakref_key(frame.conn_obj)
+                                                     : g_pgsql_default_conn_wkey;
+            if (wkey != 0) {
+                inspector_pgsql_conn_t *conn = inspector_pgsql_conn_find_by_wkey(wkey);
+                if (conn != NULL) {
+                    conn->finalizing_clear = true;
+                    inspector_pgsql_conn_drain_async(conn, true, false);
+                    if (g_pgsql_default_conn_wkey == wkey) {
+                        g_pgsql_default_conn_wkey = 0;
+                    }
+                    zend_weakrefs_hash_del(&g_pgsql_conns, zend_weakref_key_to_object(wkey));
+                }
+            }
+        }
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+/* Cancellation can consume results without a pg_get_result() call.
+ * A successful reset also loses all prepared statements on this session. */
+static void inspector_on_pg_session_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+}
+
+static void inspector_on_pg_session_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
+    if (EG(exception) == NULL && retval != NULL) {
+        zval *rv = retval;
+        ZVAL_DEREF(rv);
+        if (Z_TYPE_P(rv) == IS_TRUE) {
+            zend_object *obj = inspector_extract_obj_arg_at(ex, 1, "PgSql\\Connection");
+            inspector_pgsql_conn_t *conn = obj ? inspector_pgsql_resolve_conn(obj, false) : NULL;
+            if (conn != NULL) {
+                inspector_pgsql_conn_drain_async(conn, true, false);
+                if (zend_string_equals_literal_ci(ex->func->common.function_name,
+                                                  "pg_connection_reset")) {
+                    zend_hash_clean(&conn->stmts);
+                }
+            }
+        }
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_pg_sync_query_begin(zend_execute_data *ex, uint8_t op, bool has_params_arg)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    const uint32_t nargs = ZEND_CALL_NUM_ARGS(ex);
+    zend_object *conn_obj = NULL;
+    uint32_t sql_arg_num = 0;
+    if (has_params_arg) {
+        /* pg_query_params($conn, $query, $params) or pg_query_params($query, $params) */
+        if (nargs >= 3) {
+            conn_obj = inspector_extract_obj_arg_at(ex, 1, "PgSql\\Connection");
+            if (conn_obj == NULL) {
+                return;
+            }
+            sql_arg_num = 2;
+        } else if (nargs == 2) {
+            if (inspector_extract_obj_arg_at(ex, 1, "PgSql\\Connection") != NULL) {
+                return;
+            }
+            sql_arg_num = 1;
+        } else {
+            return;
+        }
+    } else {
+        /* pg_query($conn, $query) or pg_query($query) */
+        if (nargs >= 2) {
+            conn_obj = inspector_extract_obj_arg_at(ex, 1, "PgSql\\Connection");
+            if (conn_obj == NULL) {
+                return;
+            }
+            sql_arg_num = 2;
+        } else if (nargs == 1) {
+            if (inspector_extract_obj_arg_at(ex, 1, "PgSql\\Connection") != NULL) {
+                return;
+            }
+            sql_arg_num = 1;
+        } else {
+            return;
+        }
+    }
+
+    const char *sql = NULL;
+    size_t sql_len = 0;
+    bool deferred_sql = false;
+    if (!inspector_extract_string_arg_at(ex, sql_arg_num, &sql, &sql_len, NULL)) {
+        if (!inspector_has_deferred_sql_arg(ex, sql_arg_num)) {
+            return;
+        }
+        sql = NULL;
+        sql_len = 0;
+        deferred_sql = true;
+    } else if (sql_len == 0) {
+        return;
+    }
+
+    const char *origin_file = NULL;
+    size_t origin_file_len = 0;
+    uint32_t origin_line = 0;
+    char func_buf[256];
+    size_t func_len = 0;
+    inspector_resolve_origin(
+        ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+
+    inspector_pgsql_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.ex = ex;
+    frame.conn_obj = conn_obj;
+    frame.kind = INSPECTOR_PG_FRAME_SYNC_QUERY;
+    frame.op = op;
+    frame.sql_arg_num = sql_arg_num;
+    frame.deferred_sql = deferred_sql;
+    if (!inspector_pgsql_frame_push(&frame)) {
+        inspector_bridge_record_dropped_query();
+        return;
+    }
+    inspector_bridge_pdo_query_begin((uintptr_t)ex,
+                                     op,
+                                     sql,
+                                     sql_len,
+                                     0,
+                                     origin_file,
+                                     origin_file_len,
+                                     origin_line,
+                                     func_buf,
+                                     func_len,
+                                     INSPECTOR_QUERY_FLAG_PGSQL,
+                                     deferred_sql);
+}
+
+static void inspector_on_pg_query_begin(zend_execute_data *ex)
+{
+    inspector_pg_sync_query_begin(ex, INSPECTOR_QUERY_OP_QUERY, false);
+}
+
+static void inspector_on_pg_query_params_begin(zend_execute_data *ex)
+{
+    inspector_pg_sync_query_begin(ex, INSPECTOR_QUERY_OP_QUERY_PARAMS, true);
+}
+
+static void inspector_on_pg_sync_query_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    inspector_pgsql_frame_t frame = {0};
+    const bool have_frame = inspector_pgsql_frame_pop(ex, &frame);
+
+    bool is_error = (EG(exception) != NULL);
+    if (!is_error && retval != NULL) {
+        zval *rv = retval;
+        ZVAL_DEREF(rv);
+        if (Z_TYPE_P(rv) == IS_FALSE) {
+            is_error = true;
+        }
+    }
+
+    const char *resolved_sql = NULL;
+    size_t resolved_sql_len = 0;
+    char fallback_buf[256];
+    if (have_frame) {
+        if (frame.kind == INSPECTOR_PG_FRAME_SYNC_QUERY && frame.deferred_sql) {
+            inspector_extract_string_arg_at(
+                ex, frame.sql_arg_num, &resolved_sql, &resolved_sql_len, NULL);
+        } else if (frame.kind == INSPECTOR_PG_FRAME_SYNC_EXECUTE && frame.deferred_name) {
+            const char *name = NULL;
+            size_t name_len = 0;
+            if (inspector_extract_string_arg_at(ex, frame.name_arg_num, &name, &name_len, NULL)) {
+                inspector_pgsql_conn_t *conn = inspector_pgsql_resolve_conn(frame.conn_obj, false);
+                const char *found = inspector_pgsql_stmt_get(conn, name, name_len);
+                if (found != NULL) {
+                    resolved_sql = found;
+                    resolved_sql_len = strlen(found);
+                } else {
+                    resolved_sql_len = inspector_pgsql_format_fallback_exec_sql(
+                        name, name_len, fallback_buf, sizeof(fallback_buf));
+                    resolved_sql = fallback_buf;
+                }
+            }
+        }
+    }
+
+    if (have_frame) {
+        (void)inspector_bridge_pdo_query_end(
+            (uintptr_t)ex, is_error, resolved_sql, resolved_sql_len, false);
+        /* A server error (false) also drains an earlier async result.
+         * An argument exception does not. Preserve nested sends from a PHP error handler. */
+        if (EG(exception) == NULL && retval != NULL) {
+            inspector_pgsql_conn_t *conn = inspector_pgsql_resolve_conn(frame.conn_obj, false);
+            if (!is_error && frame.kind == INSPECTOR_PG_FRAME_SYNC_QUERY && conn != NULL &&
+                zend_hash_num_elements(&conn->stmts) != 0) {
+                const char *submitted = NULL;
+                size_t submitted_len = 0;
+                if (inspector_extract_string_arg_at(ex, frame.sql_arg_num, &submitted, &submitted_len, NULL)) {
+                    (void)inspector_pg_apply_ddl(conn, submitted, false);
+                }
+            }
+            if (conn != NULL && conn->dispatch_id == frame.dispatch_id) {
+                inspector_pgsql_conn_drain_async(conn, true, false);
+            }
+        }
+    }
+
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_on_pg_prepare_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    const uint32_t nargs = ZEND_CALL_NUM_ARGS(ex);
+    zend_object *conn_obj = NULL;
+    uint32_t name_arg_num = 0;
+    uint32_t sql_arg_num = 0;
+    if (nargs >= 3) {
+        conn_obj = inspector_extract_obj_arg_at(ex, 1, "PgSql\\Connection");
+        if (conn_obj == NULL) {
+            return;
+        }
+        name_arg_num = 2;
+        sql_arg_num = 3;
+    } else if (nargs == 2) {
+        if (inspector_extract_obj_arg_at(ex, 1, "PgSql\\Connection") != NULL) {
+            return;
+        }
+        name_arg_num = 1;
+        sql_arg_num = 2;
+    } else {
+        return;
+    }
+
+    const char *stmt_name = NULL;
+    size_t stmt_name_len = 0;
+    bool deferred_name = false;
+    if (!inspector_extract_string_arg_at(ex, name_arg_num, &stmt_name, &stmt_name_len, NULL)) {
+        if (!inspector_has_deferred_sql_arg(ex, name_arg_num)) {
+            return;
+        }
+        deferred_name = true;
+    }
+
+    const char *sql = NULL;
+    size_t sql_len = 0;
+    bool deferred_sql = false;
+    if (!inspector_extract_string_arg_at(ex, sql_arg_num, &sql, &sql_len, NULL)) {
+        if (!inspector_has_deferred_sql_arg(ex, sql_arg_num)) {
+            return;
+        }
+        deferred_sql = true;
+    } else if (sql_len == 0) {
+        return;
+    }
+
+    const char *origin_file = NULL;
+    size_t origin_file_len = 0;
+    uint32_t origin_line = 0;
+    char func_buf[256];
+    size_t func_len = 0;
+    inspector_resolve_origin(
+        ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+
+    inspector_pgsql_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.ex = ex;
+    frame.conn_obj = conn_obj;
+    frame.kind = INSPECTOR_PG_FRAME_SYNC_PREPARE;
+    frame.op = INSPECTOR_QUERY_OP_PREPARE;
+    frame.name_arg_num = name_arg_num;
+    frame.sql_arg_num = sql_arg_num;
+    frame.deferred_name = deferred_name;
+    frame.deferred_sql = deferred_sql;
+    frame.start_ns = inspector_bridge_current_request_offset_ns();
+    if (sql != NULL && sql_len > 0) {
+        sql_len = inspector_sql_capture_len(sql_len);
+        frame.sql = inspector_dup_cstr(sql, sql_len);
+        frame.sql_len = (frame.sql != NULL) ? sql_len : 0;
+    }
+    if (stmt_name != NULL && stmt_name_len > 0) {
+        frame.stmt_name = inspector_dup_cstr(stmt_name, stmt_name_len);
+        frame.stmt_name_len = (frame.stmt_name != NULL) ? stmt_name_len : 0;
+    }
+    frame.origin_file = inspector_dup_cstr(origin_file, origin_file_len);
+    frame.origin_file_len = (frame.origin_file != NULL) ? origin_file_len : 0;
+    frame.origin_line = origin_line;
+    frame.origin_func = inspector_dup_cstr(func_buf, func_len);
+    frame.origin_func_len = (frame.origin_func != NULL) ? func_len : 0;
+
+    if (!inspector_pgsql_frame_push(&frame)) {
+        inspector_pgsql_frame_free_fields(&frame);
+    }
+}
+
+static void inspector_on_pg_prepare_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    inspector_pgsql_frame_t frame = {0};
+    const bool have_frame = inspector_pgsql_frame_pop(ex, &frame);
+    if (have_frame) {
+        const char *sql = frame.sql;
+        size_t sql_len = frame.sql_len;
+        if (frame.deferred_sql && sql == NULL) {
+            inspector_extract_string_arg_at(ex, frame.sql_arg_num, &sql, &sql_len, NULL);
+        }
+        const char *name = frame.stmt_name != NULL ? frame.stmt_name : "";
+        size_t name_len = frame.stmt_name_len;
+        if (frame.deferred_name) {
+            const char *resolved_name = NULL;
+            size_t resolved_name_len = 0;
+            if (inspector_extract_string_arg_at(
+                    ex, frame.name_arg_num, &resolved_name, &resolved_name_len, NULL)) {
+                name = resolved_name;
+                name_len = resolved_name_len;
+            }
+        }
+        bool is_error = (EG(exception) != NULL);
+        if (!is_error && retval != NULL) {
+            zval *rv = retval;
+            ZVAL_DEREF(rv);
+            if (Z_TYPE_P(rv) == IS_FALSE) {
+                is_error = true;
+            }
+        }
+        inspector_pgsql_conn_t *conn = inspector_pgsql_resolve_conn(frame.conn_obj, !is_error);
+        if (EG(exception) == NULL && retval != NULL && conn && conn->dispatch_id == frame.dispatch_id) {
+            inspector_pgsql_conn_drain_async(conn, true, false);
+        }
+        if (!is_error) {
+            if (sql != NULL && sql_len > 0) {
+                inspector_pgsql_stmt_set(conn, name, name_len, sql, sql_len);
+            }
+        } else if (sql != NULL && sql_len > 0) {
+            const uint64_t end_ns = inspector_bridge_current_request_offset_ns();
+            (void)inspector_bridge_record_query(
+                frame.start_ns,
+                end_ns,
+                INSPECTOR_QUERY_OP_PREPARE,
+                sql,
+                sql_len,
+                frame.origin_file,
+                frame.origin_file_len,
+                frame.origin_line,
+                frame.origin_func,
+                frame.origin_func_len,
+                INSPECTOR_QUERY_FLAG_PGSQL | INSPECTOR_QUERY_FLAG_ERROR);
+        }
+        inspector_pgsql_frame_free_fields(&frame);
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_on_pg_execute_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    const uint32_t nargs = ZEND_CALL_NUM_ARGS(ex);
+    zend_object *conn_obj = NULL;
+    uint32_t name_arg_num = 0;
+    /* pg_execute($conn, $stmtname, $params) or pg_execute($stmtname, $params) */
+    if (nargs >= 3) {
+        conn_obj = inspector_extract_obj_arg_at(ex, 1, "PgSql\\Connection");
+        if (conn_obj == NULL) {
+            return;
+        }
+        name_arg_num = 2;
+    } else if (nargs == 2) {
+        if (inspector_extract_obj_arg_at(ex, 1, "PgSql\\Connection") != NULL) {
+            return;
+        }
+        name_arg_num = 1;
+    } else {
+        return;
+    }
+
+    const char *stmt_name = NULL;
+    size_t stmt_name_len = 0;
+    bool deferred_name = false;
+    const char *sql = NULL;
+    size_t sql_len = 0;
+    char fallback_buf[256];
+    if (!inspector_extract_string_arg_at(ex, name_arg_num, &stmt_name, &stmt_name_len, NULL)) {
+        if (!inspector_has_deferred_sql_arg(ex, name_arg_num)) {
+            return;
+        }
+        deferred_name = true;
+    } else {
+        inspector_pgsql_conn_t *conn = inspector_pgsql_resolve_conn(conn_obj, false);
+        const char *found = inspector_pgsql_stmt_get(conn, stmt_name, stmt_name_len);
+        if (found != NULL) {
+            sql = found;
+            sql_len = strlen(found);
+        } else {
+            sql_len = inspector_pgsql_format_fallback_exec_sql(
+                stmt_name, stmt_name_len, fallback_buf, sizeof(fallback_buf));
+            sql = fallback_buf;
+        }
+    }
+
+    const char *origin_file = NULL;
+    size_t origin_file_len = 0;
+    uint32_t origin_line = 0;
+    char func_buf[256];
+    size_t func_len = 0;
+    inspector_resolve_origin(
+        ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+
+    inspector_pgsql_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.ex = ex;
+    frame.conn_obj = conn_obj;
+    frame.kind = INSPECTOR_PG_FRAME_SYNC_EXECUTE;
+    frame.op = INSPECTOR_QUERY_OP_EXECUTE;
+    frame.name_arg_num = name_arg_num;
+    frame.deferred_name = deferred_name;
+    if (!inspector_pgsql_frame_push(&frame)) {
+        inspector_bridge_record_dropped_query();
+        return;
+    }
+    inspector_bridge_pdo_query_begin((uintptr_t)ex,
+                                     INSPECTOR_QUERY_OP_EXECUTE,
+                                     sql,
+                                     sql_len,
+                                     0,
+                                     origin_file,
+                                     origin_file_len,
+                                     origin_line,
+                                     func_buf,
+                                     func_len,
+                                     INSPECTOR_QUERY_FLAG_PGSQL,
+                                     deferred_name);
+}
+
+static void inspector_pg_async_send_begin(zend_execute_data *ex, uint8_t op)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    zend_object *conn_obj = inspector_extract_obj_arg_at(ex, 1, "PgSql\\Connection");
+    if (conn_obj == NULL) {
+        return;
+    }
+
+    const uint32_t nargs = ZEND_CALL_NUM_ARGS(ex);
+    uint32_t name_arg_num = 0;
+    uint32_t sql_arg_num = 0;
+    const char *stmt_name = NULL;
+    size_t stmt_name_len = 0;
+    bool deferred_name = false;
+    const char *sql = NULL;
+    size_t sql_len = 0;
+    bool deferred_sql = false;
+    char fallback_buf[256];
+
+    if (op == INSPECTOR_QUERY_OP_ASYNC_QUERY) {
+        if (nargs < 2) return;
+        sql_arg_num = 2;
+    } else if (op == INSPECTOR_QUERY_OP_ASYNC_QUERY_PARAMS) {
+        if (nargs < 3) return;
+        sql_arg_num = 2;
+    } else if (op == INSPECTOR_QUERY_OP_ASYNC_PREPARE) {
+        if (nargs < 3) return;
+        name_arg_num = 2;
+        sql_arg_num = 3;
+    } else if (op == INSPECTOR_QUERY_OP_ASYNC_EXECUTE) {
+        if (nargs < 3) return;
+        name_arg_num = 2;
+    } else {
+        return;
+    }
+
+    if (name_arg_num != 0) {
+        if (!inspector_extract_string_arg_at(ex, name_arg_num, &stmt_name, &stmt_name_len, NULL)) {
+            if (!inspector_has_deferred_sql_arg(ex, name_arg_num)) {
+                return;
+            }
+            deferred_name = true;
+        }
+    }
+
+    if (sql_arg_num != 0) {
+        if (!inspector_extract_string_arg_at(ex, sql_arg_num, &sql, &sql_len, NULL)) {
+            if (!inspector_has_deferred_sql_arg(ex, sql_arg_num)) {
+                return;
+            }
+            deferred_sql = true;
+        } else if (sql_len == 0) {
+            return;
+        }
+    } else if (op == INSPECTOR_QUERY_OP_ASYNC_EXECUTE && !deferred_name) {
+        inspector_pgsql_conn_t *conn = inspector_pgsql_resolve_conn(conn_obj, false);
+        const char *found = inspector_pgsql_stmt_get(conn, stmt_name, stmt_name_len);
+        if (found != NULL) {
+            sql = found;
+            sql_len = strlen(found);
+        } else {
+            sql_len = inspector_pgsql_format_fallback_exec_sql(
+                stmt_name, stmt_name_len, fallback_buf, sizeof(fallback_buf));
+            sql = fallback_buf;
+        }
+    }
+
+    const char *origin_file = NULL;
+    size_t origin_file_len = 0;
+    uint32_t origin_line = 0;
+    char func_buf[256];
+    size_t func_len = 0;
+    inspector_resolve_origin(
+        ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+
+    inspector_pgsql_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.ex = ex;
+    frame.conn_obj = conn_obj;
+    frame.kind = INSPECTOR_PG_FRAME_ASYNC_SEND;
+    frame.op = op;
+    frame.name_arg_num = name_arg_num;
+    frame.sql_arg_num = sql_arg_num;
+    frame.deferred_name = deferred_name;
+    frame.deferred_sql = deferred_sql;
+    frame.start_ns = inspector_bridge_current_request_offset_ns();
+    if (sql != NULL && sql_len > 0) {
+        sql_len = inspector_sql_capture_len(sql_len);
+        frame.sql = inspector_dup_cstr(sql, sql_len);
+        frame.sql_len = (frame.sql != NULL) ? sql_len : 0;
+    }
+    if (stmt_name != NULL && stmt_name_len > 0) {
+        frame.stmt_name = inspector_dup_cstr(stmt_name, stmt_name_len);
+        frame.stmt_name_len = (frame.stmt_name != NULL) ? stmt_name_len : 0;
+    }
+    frame.origin_file = inspector_dup_cstr(origin_file, origin_file_len);
+    frame.origin_file_len = (frame.origin_file != NULL) ? origin_file_len : 0;
+    frame.origin_line = origin_line;
+    frame.origin_func = inspector_dup_cstr(func_buf, func_len);
+    frame.origin_func_len = (frame.origin_func != NULL) ? func_len : 0;
+
+    if (!inspector_pgsql_frame_push(&frame)) {
+        inspector_pgsql_frame_free_fields(&frame);
+        inspector_bridge_record_dropped_query();
+    }
+}
+
+static void inspector_on_pg_send_query_begin(zend_execute_data *ex)
+{
+    inspector_pg_async_send_begin(ex, INSPECTOR_QUERY_OP_ASYNC_QUERY);
+}
+
+static void inspector_on_pg_send_query_params_begin(zend_execute_data *ex)
+{
+    inspector_pg_async_send_begin(ex, INSPECTOR_QUERY_OP_ASYNC_QUERY_PARAMS);
+}
+
+static void inspector_on_pg_send_prepare_begin(zend_execute_data *ex)
+{
+    inspector_pg_async_send_begin(ex, INSPECTOR_QUERY_OP_ASYNC_PREPARE);
+}
+
+static void inspector_on_pg_send_execute_begin(zend_execute_data *ex)
+{
+    inspector_pg_async_send_begin(ex, INSPECTOR_QUERY_OP_ASYNC_EXECUTE);
+}
+
+static void inspector_on_pg_async_send_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    inspector_pgsql_frame_t frame = {0};
+    const bool have_frame = inspector_pgsql_frame_pop(ex, &frame);
+    if (have_frame) {
+        if (frame.deferred_name && frame.name_arg_num != 0) {
+            const char *name = NULL;
+            size_t name_len = 0;
+            if (inspector_extract_string_arg_at(ex, frame.name_arg_num, &name, &name_len, NULL)) {
+                free(frame.stmt_name);
+                frame.stmt_name = inspector_dup_cstr(name, name_len);
+                frame.stmt_name_len = (frame.stmt_name != NULL) ? name_len : 0;
+                if (frame.op == INSPECTOR_QUERY_OP_ASYNC_EXECUTE && frame.sql == NULL) {
+                    inspector_pgsql_conn_t *conn =
+                        inspector_pgsql_resolve_conn(frame.conn_obj, false);
+                    const char *found = inspector_pgsql_stmt_get(conn, name, name_len);
+                    if (found != NULL) {
+                        frame.sql_len = strlen(found);
+                        frame.sql = inspector_dup_cstr(found, frame.sql_len);
+                        if (frame.sql == NULL) frame.sql_len = 0;
+                    } else {
+                        char fallback_buf[256];
+                        size_t flen = inspector_pgsql_format_fallback_exec_sql(
+                            name, name_len, fallback_buf, sizeof(fallback_buf));
+                        frame.sql = inspector_dup_cstr(fallback_buf, flen);
+                        frame.sql_len = (frame.sql != NULL) ? flen : 0;
+                    }
+                }
+            }
+        }
+        if (frame.deferred_sql && frame.sql_arg_num != 0 && frame.sql == NULL) {
+            const char *sql = NULL;
+            size_t sql_len = 0;
+            if (inspector_extract_string_arg_at(ex, frame.sql_arg_num, &sql, &sql_len, NULL) &&
+                sql_len > 0) {
+                sql_len = inspector_sql_capture_len(sql_len);
+                frame.sql = inspector_dup_cstr(sql, sql_len);
+                frame.sql_len = (frame.sql != NULL) ? sql_len : 0;
+            }
+        }
+
+        bool is_error = (EG(exception) != NULL);
+        if (!is_error && retval != NULL) {
+            zval *rv = retval;
+            ZVAL_DEREF(rv);
+            if (Z_TYPE_P(rv) == IS_FALSE) {
+                is_error = true;
+            }
+        }
+
+        if (is_error) {
+            if (frame.sql != NULL && frame.sql_len > 0) {
+                const uint64_t end_ns = inspector_bridge_current_request_offset_ns();
+                (void)inspector_bridge_record_query(
+                    frame.start_ns,
+                    end_ns,
+                    frame.op,
+                    frame.sql,
+                    frame.sql_len,
+                    frame.origin_file,
+                    frame.origin_file_len,
+                    frame.origin_line,
+                    frame.origin_func,
+                    frame.origin_func_len,
+                    INSPECTOR_QUERY_FLAG_PGSQL | INSPECTOR_QUERY_FLAG_ASYNC |
+                        INSPECTOR_QUERY_FLAG_ERROR);
+            }
+            inspector_pgsql_frame_free_fields(&frame);
+        } else if (frame.sql != NULL && frame.sql_len > 0) {
+            inspector_pgsql_conn_t *conn = inspector_pgsql_conn_get_or_create(frame.conn_obj);
+            /* ext/pgsql accepts a new dispatch only after the previous command
+             * is no longer pending. Never pair the new result with stale SQL. */
+            if (conn != NULL) {
+                inspector_pgsql_conn_drain_async(conn, true, false);
+                inspector_pgsql_async_entry_t *entry =
+                    (inspector_pgsql_async_entry_t *)calloc(1, sizeof(*entry));
+                if (entry != NULL) {
+                    entry->start_ns = frame.start_ns;
+                    entry->op = frame.op;
+                    entry->sql = frame.sql;
+                    entry->sql_len = frame.sql_len;
+                    entry->stmt_name = frame.stmt_name;
+                    entry->stmt_name_len = frame.stmt_name_len;
+                    entry->origin_file = frame.origin_file;
+                    entry->origin_file_len = frame.origin_file_len;
+                    entry->origin_line = frame.origin_line;
+                    entry->origin_func = frame.origin_func;
+                    entry->origin_func_len = frame.origin_func_len;
+                    if (conn->async_tail != NULL) {
+                        conn->async_tail->next = entry;
+                    } else {
+                        conn->async_head = entry;
+                    }
+                    ++conn->dispatch_id;
+                    conn->async_tail = entry;
+                    ++conn->async_count;
+                    conn->last_reaped_qidx = -1;
+                } else {
+                    inspector_pgsql_frame_free_fields(&frame);
+                    inspector_bridge_record_dropped_query();
+                }
+            } else {
+                inspector_pgsql_frame_free_fields(&frame);
+                inspector_bridge_record_dropped_query();
+            }
+        } else {
+            inspector_pgsql_frame_free_fields(&frame);
+        }
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_on_pg_get_result_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    zend_object *conn_obj = inspector_extract_obj_arg_at(ex, 1, "PgSql\\Connection");
+    if (conn_obj == NULL || ZEND_CALL_NUM_ARGS(ex) != 1) {
+        return;
+    }
+    inspector_pgsql_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.ex = ex;
+    frame.conn_obj = conn_obj;
+    frame.kind = INSPECTOR_PG_FRAME_GET_RESULT;
+    (void)inspector_pgsql_frame_push(&frame);
+}
+
+static void inspector_on_pg_get_result_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    inspector_pgsql_frame_t frame = {0};
+    const bool have_frame = inspector_pgsql_frame_pop(ex, &frame);
+    if (have_frame && frame.conn_obj != NULL) {
+        inspector_pgsql_conn_t *conn = inspector_pgsql_resolve_conn(frame.conn_obj, false);
+        if (conn != NULL) {
+            zval *rv = retval;
+            if (rv != NULL) {
+                ZVAL_DEREF(rv);
+            }
+            if (EG(exception) == NULL && rv != NULL && Z_TYPE_P(rv) == IS_OBJECT) {
+                const bool res_err = inspector_pgsql_result_is_error(rv);
+                if (conn->async_head != NULL) {
+                    inspector_pgsql_async_entry_t *entry = conn->async_head;
+                    conn->async_head = entry->next;
+                    if (conn->async_head == NULL) {
+                        conn->async_tail = NULL;
+                    }
+                    if (conn->async_count > 0) {
+                        --conn->async_count;
+                    }
+                    if (entry->op == INSPECTOR_QUERY_OP_ASYNC_PREPARE) {
+                        if (!res_err) {
+                            inspector_pgsql_stmt_set(conn,
+                                                     entry->stmt_name,
+                                                     entry->stmt_name_len,
+                                                     entry->sql,
+                                                     entry->sql_len);
+                        } else if (entry->sql != NULL && entry->sql_len > 0) {
+                            const uint64_t end_ns = inspector_bridge_current_request_offset_ns();
+                            (void)inspector_bridge_record_query(
+                                entry->start_ns,
+                                end_ns,
+                                entry->op,
+                                entry->sql,
+                                entry->sql_len,
+                                entry->origin_file,
+                                entry->origin_file_len,
+                                entry->origin_line,
+                                entry->origin_func,
+                                entry->origin_func_len,
+                                INSPECTOR_QUERY_FLAG_PGSQL | INSPECTOR_QUERY_FLAG_ASYNC |
+                                    INSPECTOR_QUERY_FLAG_ERROR);
+                        }
+                        conn->last_reaped_qidx = -1;
+                    } else if (entry->sql != NULL && entry->sql_len > 0) {
+                        const uint64_t end_ns = inspector_bridge_current_request_offset_ns();
+                        uint8_t flags = INSPECTOR_QUERY_FLAG_PGSQL | INSPECTOR_QUERY_FLAG_ASYNC;
+                        if (res_err) {
+                            flags |= INSPECTOR_QUERY_FLAG_ERROR;
+                        }
+                        const int64_t q_idx = inspector_bridge_record_query(entry->start_ns,
+                                                                            end_ns,
+                                                                            entry->op,
+                                                                            entry->sql,
+                                                                            entry->sql_len,
+                                                                            entry->origin_file,
+                                                                            entry->origin_file_len,
+                                                                            entry->origin_line,
+                                                                            entry->origin_func,
+                                                                            entry->origin_func_len,
+                                                                            flags);
+                        conn->last_reaped_qidx = q_idx;
+                    } else {
+                        conn->last_reaped_qidx = -1;
+                    }
+                    if (!res_err && (entry->op == INSPECTOR_QUERY_OP_ASYNC_QUERY ||
+                                     entry->op == INSPECTOR_QUERY_OP_ASYNC_QUERY_PARAMS)) {
+                        conn->batch_cursor = inspector_pg_apply_ddl(conn, entry->sql, true);
+                        if (conn->batch_cursor != NULL) {
+                            conn->batch_sql = entry->sql;
+                            entry->sql = NULL;
+                        }
+                    }
+                    inspector_pgsql_async_entry_free(entry);
+                } else if (!res_err && conn->batch_cursor != NULL) {
+                    conn->batch_cursor = inspector_pg_apply_ddl(conn, conn->batch_cursor, true);
+                } else if (res_err && conn->last_reaped_qidx >= 0) {
+                    /* Late error on 2nd+ result of a multi-statement pg_send_query(). */
+                    inspector_bridge_mark_query_error((uint32_t)conn->last_reaped_qidx);
+                }
+            } else {
+                /* pg_get_result() returned false or threw: no more results pending on conn. */
+                inspector_pgsql_conn_drain_async(conn, true, EG(exception) != NULL);
             }
         }
     }
@@ -6725,6 +8519,11 @@ static zend_observer_fcall_handlers inspector_observer_init(zend_execute_data *e
                 handlers.end = inspector_on_mysqli_oop_next_result_end;
                 return handlers;
             }
+            if (zend_string_equals_literal_ci(func->common.function_name, "reap_async_query")) {
+                handlers.begin = inspector_on_mysqli_oop_reap_begin;
+                handlers.end = inspector_on_mysqli_reap_end;
+                return handlers;
+            }
             if (zend_string_equals_literal_ci(func->common.function_name, "close")) {
                 handlers.begin = inspector_on_mysqli_stmt_close_begin;
                 handlers.end = inspector_on_mysqli_oop_close_end;
@@ -6865,6 +8664,73 @@ static zend_observer_fcall_handlers inspector_observer_init(zend_execute_data *e
         if (zend_string_equals_literal_ci(func->common.function_name, "mysqli_next_result")) {
             handlers.begin = inspector_on_mysqli_proc_next_result_begin;
             handlers.end = inspector_on_mysqli_proc_next_result_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "mysqli_reap_async_query")) {
+            handlers.begin = inspector_on_mysqli_proc_reap_begin;
+            handlers.end = inspector_on_mysqli_reap_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "pg_connect") ||
+            zend_string_equals_literal_ci(func->common.function_name, "pg_pconnect")) {
+            handlers.begin = inspector_on_pg_connect_begin;
+            handlers.end = inspector_on_pg_connect_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "pg_connection_reset") ||
+            zend_string_equals_literal_ci(func->common.function_name, "pg_cancel_query")) {
+            handlers.begin = inspector_on_pg_session_begin;
+            handlers.end = inspector_on_pg_session_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "pg_close")) {
+            handlers.begin = inspector_on_pg_close_begin;
+            handlers.end = inspector_on_pg_close_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "pg_query")) {
+            handlers.begin = inspector_on_pg_query_begin;
+            handlers.end = inspector_on_pg_sync_query_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "pg_query_params")) {
+            handlers.begin = inspector_on_pg_query_params_begin;
+            handlers.end = inspector_on_pg_sync_query_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "pg_prepare")) {
+            handlers.begin = inspector_on_pg_prepare_begin;
+            handlers.end = inspector_on_pg_prepare_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "pg_execute")) {
+            handlers.begin = inspector_on_pg_execute_begin;
+            handlers.end = inspector_on_pg_sync_query_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "pg_send_query")) {
+            handlers.begin = inspector_on_pg_send_query_begin;
+            handlers.end = inspector_on_pg_async_send_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "pg_send_query_params")) {
+            handlers.begin = inspector_on_pg_send_query_params_begin;
+            handlers.end = inspector_on_pg_async_send_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "pg_send_prepare")) {
+            handlers.begin = inspector_on_pg_send_prepare_begin;
+            handlers.end = inspector_on_pg_async_send_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "pg_send_execute")) {
+            handlers.begin = inspector_on_pg_send_execute_begin;
+            handlers.end = inspector_on_pg_async_send_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "pg_get_result")) {
+            handlers.begin = inspector_on_pg_get_result_begin;
+            handlers.end = inspector_on_pg_get_result_end;
             return handlers;
         }
         if (zend_string_equals_literal_ci(func->common.function_name, "mysqli_close")) {
@@ -7422,7 +9288,7 @@ PHP_FUNCTION(inspector_queries)
         }
 
         zval item;
-        array_init_size(&item, 9);
+        array_init_size(&item, 10);
         add_assoc_string(&item, "driver", inspector_query_driver_to_str(q.flags));
         add_assoc_string(&item, "op", inspector_query_op_to_str(q.op));
         add_assoc_string(&item, "sql", q.sql ? q.sql : "");
@@ -7432,6 +9298,7 @@ PHP_FUNCTION(inspector_queries)
         add_assoc_long(&item, "start_ns", (zend_long)q.start_ns);
         add_assoc_long(&item, "duration_ns", (zend_long)q.duration_ns);
         add_assoc_bool(&item, "error", (q.flags & INSPECTOR_QUERY_FLAG_ERROR) != 0);
+        add_assoc_bool(&item, "async", (q.flags & INSPECTOR_QUERY_FLAG_ASYNC) != 0);
         add_next_index_zval(return_value, &item);
     }
 }
@@ -7694,8 +9561,12 @@ PHP_RINIT_FUNCTION(inspector)
     inspector_clear_mysqli_direct_stack();
     inspector_clear_mysqli_prep_stack();
     inspector_clear_mysqli_next_res_stack();
+    inspector_clear_mysqli_reap_stack();
     inspector_clear_mysqli_stmts();
     inspector_clear_mysqli_multi_batches();
+    inspector_clear_mysqli_async_pending(false);
+    inspector_clear_pgsql_frames();
+    inspector_clear_pgsql_conns(false);
     inspector_clear_seen_exceptions();
     inspector_clear_redis_conns();
     inspector_clear_redis_frames();
@@ -7927,6 +9798,13 @@ PHP_RINIT_FUNCTION(inspector)
         g_mysqli_stmts_init = true;
         zend_hash_init(&g_mysqli_multi_batches, 8, NULL, NULL, 0);
         g_mysqli_multi_batches_init = true;
+        zend_hash_init(&g_mysqli_async_pending, 8, NULL, inspector_mysqli_async_entry_dtor, 0);
+        g_mysqli_async_pending_init = true;
+        zend_hash_init(&g_pgsql_conns, 8, NULL, inspector_pgsql_conn_dtor, 0);
+        g_pgsql_conns_init = true;
+        zend_hash_init(&g_pgsql_fallback_stmts, 8, NULL, inspector_free_cstr_ptr_dtor, 1);
+        g_pgsql_fallback_stmts_init = true;
+        g_pgsql_default_conn_wkey = 0;
         zend_hash_init(&g_seen_exceptions, 16, NULL, NULL, 0);
         g_seen_exceptions_init = true;
         zend_hash_init(&g_redis_conns, 8, NULL, inspector_redis_conn_dtor, 0);
@@ -7977,6 +9855,8 @@ PHP_RSHUTDOWN_FUNCTION(inspector)
     inspector_clear_seen_exceptions();
     inspector_clear_redis_conns();
     inspector_clear_redis_frames();
+    inspector_clear_mysqli_async_pending(true);
+    inspector_clear_pgsql_conns(true);
     g_fatal_cand_count = 0;
     g_formatted_exception_idx = -1;
     g_req_active = false;
@@ -7990,8 +9870,10 @@ PHP_RSHUTDOWN_FUNCTION(inspector)
     inspector_clear_mysqli_direct_stack();
     inspector_clear_mysqli_prep_stack();
     inspector_clear_mysqli_next_res_stack();
+    inspector_clear_mysqli_reap_stack();
     inspector_clear_mysqli_stmts();
     inspector_clear_mysqli_multi_batches();
+    inspector_clear_pgsql_frames();
     inspector_clear_multi_pending();
     inspector_clear_multi_handles();
     inspector_clear_vendor_curl_cbs();

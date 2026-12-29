@@ -63,7 +63,8 @@ jobs:
             php${{ matrix.php }}-fpm \
             php${{ matrix.php }}-sqlite3 \
             php${{ matrix.php }}-curl \
-            php${{ matrix.php }}-mysql"
+            php${{ matrix.php }}-mysql \
+            php${{ matrix.php }}-pgsql"
           if [ "${{ matrix.php }}" != "8.5" ]; then
             PKGS="$PKGS php${{ matrix.php }}-opcache"
           fi
@@ -94,6 +95,13 @@ jobs:
           ./bin/inspector-doctor --php php${{ matrix.php }} --no-daemon
           ./bin/inspector-doctor --php php${{ matrix.php }} --no-daemon --json
           PHP=php${{ matrix.php }} ./examples/demo/run-local.sh --smoke
+
+      - name: Run live MariaDB and PostgreSQL instrumentation suites
+        if: matrix.php == '8.4'
+        run: |
+          sudo apt-get install -y mariadb-server postgresql
+          PHP=php8.4 make test-mysqli
+          PHP=php8.4 make test-pgsql
 
       - name: Run CK26 performance budget gate smoke and publish summary
         if: matrix.php == '8.4'

@@ -22,6 +22,8 @@ enum {
     INSPECTOR_FLAG_TRUNCATED = 1U << 2,
 };
 
+enum { INSPECTOR_MAX_SQL_BYTES = 8192 };
+
 enum {
     INSPECTOR_QUERY_OP_QUERY = 0,
     INSPECTOR_QUERY_OP_EXEC = 1,
@@ -30,12 +32,19 @@ enum {
     INSPECTOR_QUERY_OP_REAL_QUERY = 4,
     INSPECTOR_QUERY_OP_EXECUTE_QUERY = 5,
     INSPECTOR_QUERY_OP_MULTI_QUERY = 6,
+    INSPECTOR_QUERY_OP_QUERY_PARAMS = 7,
+    INSPECTOR_QUERY_OP_ASYNC_QUERY = 8,
+    INSPECTOR_QUERY_OP_ASYNC_QUERY_PARAMS = 9,
+    INSPECTOR_QUERY_OP_ASYNC_PREPARE = 10,
+    INSPECTOR_QUERY_OP_ASYNC_EXECUTE = 11,
 };
 
 enum {
     INSPECTOR_QUERY_FLAG_NONE = 0,
     INSPECTOR_QUERY_FLAG_ERROR = 1U << 0,
     INSPECTOR_QUERY_FLAG_MYSQLI = 1U << 1,
+    INSPECTOR_QUERY_FLAG_PGSQL = 1U << 2,
+    INSPECTOR_QUERY_FLAG_ASYNC = 1U << 3,
 };
 
 enum {
@@ -437,6 +446,18 @@ int64_t inspector_bridge_pdo_query_end(uintptr_t frame_ptr,
                                        const char *resolved_sql,
                                        size_t resolved_sql_len,
                                        bool cancel);
+uint64_t inspector_bridge_current_request_offset_ns(void);
+int64_t inspector_bridge_record_query(uint64_t start_ns,
+                                      uint64_t end_ns,
+                                      uint8_t op,
+                                      const char *sql,
+                                      size_t sql_len,
+                                      const char *origin_file,
+                                      size_t origin_file_len,
+                                      uint32_t origin_line,
+                                      const char *origin_func,
+                                      size_t origin_func_len,
+                                      uint8_t flags);
 void inspector_bridge_mark_query_error(uint32_t query_idx);
 void inspector_bridge_record_dropped_query(void);
 

@@ -858,14 +858,18 @@ void append_resource_span(std::string& out,
         begin_span(format_span_id(sid), pid_val, span_name, kSpanKindClient, s_ns, e_ns);
         ++stats.sql_spans;
 
-        const bool is_mysqli = (q.flags & static_cast<uint8_t>(QueryFlags::DriverMySQLi)) != 0;
+        const QueryDriver drv = query_driver(q.flags);
+        const char* db_system = (drv == QueryDriver::PgSQL)
+                                    ? "postgresql"
+                                    : (drv == QueryDriver::MySQLi ? "mysql" : "other_sql");
+        const bool is_async = (q.flags & static_cast<uint8_t>(QueryFlags::Async)) != 0;
         const bool is_err = (q.flags & static_cast<uint8_t>(QueryFlags::Error)) != 0;
         const std::string query_text = options.include_raw_sql ? q.sql : fingerprint_sql(q.sql);
 
         out.append(",\"attributes\":[");
         {
             AttrWriter attrs(out);
-            attrs.add_string("db.system", is_mysqli ? "mysql" : "other_sql");
+            attrs.add_string("db.system", db_system);
             attrs.add_string("db.operation.name", op_verb);
             // A fingerprint is for grouping. Without the SQL dialect, quoted
             // identifiers may be literal values and escapes may be ambiguous.
@@ -874,6 +878,9 @@ void append_resource_span(std::string& out,
             }
             attrs.add_string("inspector.db.driver", query_driver_str(q.flags));
             attrs.add_string("inspector.db.op", query_op_str(q.op));
+            if (is_async) {
+                attrs.add_bool("inspector.db.async", true);
+            }
             if (!q.origin_file.empty()) {
                 attrs.add_string("code.filepath", q.origin_file);
             }

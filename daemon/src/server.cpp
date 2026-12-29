@@ -63,7 +63,7 @@ Server::~Server() {
     stop();
 }
 
-bool Server::start(const std::string& socket_path) {
+bool Server::start(const std::string& socket_path, mode_t socket_mode) {
     stop();
 
     if (socket_path.empty()) {
@@ -80,7 +80,7 @@ bool Server::start(const std::string& socket_path) {
     // Acquire an exclusive non-blocking flock before inspecting or unlinking the socket
     // so a second inspectord instance can never steal or unlink a live daemon's socket.
     const std::string lock_path = socket_path + ".lock";
-    lock_fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+    lock_fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (lock_fd_ < 0) {
         std::fprintf(stderr,
                      "inspectord: failed to open lock file %s: %s\n",
@@ -150,8 +150,16 @@ bool Server::start(const std::string& socket_path) {
     socket_path_ = socket_path;
     owns_socket_ = true;
 
-    // Allow local PHP-FPM workers (which may run as www-data) to connect.
-    (void)::chmod(socket_path.c_str(), 0666);
+    // Apply configured Unix socket permissions (default 0666 for FPM/www-data;
+    // production deployments can restrict via --socket-mode 0660 or 0600).
+    if (::chmod(socket_path.c_str(), socket_mode & 0777) != 0) {
+        std::fprintf(stderr,
+                     "inspectord: chmod(%s) failed: %s\n",
+                     socket_path.c_str(),
+                     std::strerror(errno));
+        stop();
+        return false;
+    }
 
     if (::listen(listen_fd_, 512) != 0) {
         std::fprintf(stderr, "inspectord: listen() failed: %s\n", std::strerror(errno));
@@ -209,6 +217,9 @@ void Server::stop() noexcept {
         ::close(fd);
     }
     clients_.clear();
+    active_clients_gauge_.store(0, std::memory_order_relaxed);
+    queued_frames_gauge_.store(0, std::memory_order_relaxed);
+    queued_bytes_gauge_.store(0, std::memory_order_relaxed);
 
     if (epoll_fd_ >= 0) {
         ::close(epoll_fd_);
@@ -237,6 +248,9 @@ ServerStats Server::stats() const noexcept {
         .storage_errors = storage_errors_.load(std::memory_order_relaxed),
         .timed_out_connections = timed_out_connections_.load(std::memory_order_relaxed),
         .dropped_overload = dropped_overload_.load(std::memory_order_relaxed),
+        .queued_frames = queued_frames_gauge_.load(std::memory_order_relaxed),
+        .queued_bytes = queued_bytes_gauge_.load(std::memory_order_relaxed),
+        .active_clients = active_clients_gauge_.load(std::memory_order_relaxed),
     };
 }
 
@@ -275,6 +289,7 @@ void Server::accept_all() {
         conn.fd = cfd;
         conn.last_activity_ns = inspector::monotonic_now_ns();
         clients_.emplace(cfd, std::move(conn));
+        active_clients_gauge_.store(clients_.size(), std::memory_order_relaxed);
         accepted_connections_.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -285,6 +300,7 @@ void Server::close_client(int fd) noexcept {
     }
     ::close(fd);
     clients_.erase(fd);
+    active_clients_gauge_.store(clients_.size(), std::memory_order_relaxed);
 }
 
 void Server::evict_idle_clients(uint64_t now_ns) noexcept {
@@ -400,6 +416,8 @@ void Server::enqueue_raw_frame(std::vector<uint8_t>&& payload, uint64_t frame_ge
             .payload = std::move(payload),
         });
         queued_bytes_ += sz;
+        queued_frames_gauge_.store(raw_queue_.size(), std::memory_order_relaxed);
+        queued_bytes_gauge_.store(queued_bytes_, std::memory_order_relaxed);
     }
     queue_cv_.notify_one();
 }
@@ -471,6 +489,8 @@ void Server::ingest_worker() {
                     raw_batch.push_back(std::move(raw_queue_.front()));
                     raw_queue_.pop_front();
                 }
+                queued_frames_gauge_.store(raw_queue_.size(), std::memory_order_relaxed);
+                queued_bytes_gauge_.store(queued_bytes_, std::memory_order_relaxed);
             } else if (queue_closed_) {
                 break;
             } else if (any_limit && pol.cleanup_interval_seconds > 0) {
@@ -506,6 +526,8 @@ void Server::ingest_worker() {
                         queued_bytes_ -= frame.payload.size();
                         return true;
                     });
+                    queued_frames_gauge_.store(raw_queue_.size(), std::memory_order_relaxed);
+                    queued_bytes_gauge_.store(queued_bytes_, std::memory_order_relaxed);
                 }
                 clear_ok_ = ok;
                 if (clear_target_gen > completed_clear_gen_) {

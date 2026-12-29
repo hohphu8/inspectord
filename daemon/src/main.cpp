@@ -31,14 +31,19 @@ void handle_signal(int /*sig*/) {
 void print_usage(const char* prog) {
     std::fprintf(
         stderr,
-        "Usage: %s [--socket <path>] [--db <path>] [--http <host:port>] [--no-http]\n"
-        "          [--ui-dir <dir>] [--budgets <file.yml>] [--max-traces <N>]\n"
-        "          [--max-db-size <size>] [--retention <duration>] [--cleanup-interval <duration>]\n"
+        "Usage: %s [--socket <path>] [--socket-mode <octal>] [--db <path>]\n"
+        "          [--http <host:port>] [--no-http] [--auth-token <secret>] [--ui-dir <dir>]\n"
+        "          [--budgets <file.yml>] [--max-traces <N>] [--max-db-size <size>]\n"
+        "          [--retention <duration>] [--cleanup-interval <duration>]\n"
         "          [--otlp-endpoint <http://host:port/v1/traces>] [--otlp-header <Key=Value>]...\n"
         "          [--otlp-service <name>] [--otlp-timeout <dur>] [--otlp-batch-size <N>]\n"
         "          [--otlp-flush-interval <dur>] [--otlp-queue-size <N>] [--otlp-no-php-spans]\n"
         "          [--otlp-min-span <dur>] [--otlp-max-php-spans <N>] [--otlp-raw-sql]\n"
-        "          [--quiet] [--list [limit]]\n"
+        "          [--quiet] [--list [limit]] [--version]\n"
+        "\n"
+        "Security & socket options:\n"
+        "  --auth-token <secret>        Require Bearer/cookie auth on HTTP API (or INSPECTORD_AUTH_TOKEN)\n"
+        "  --socket-mode <octal>        Unix socket file mode, e.g. 0660, 0600 (default: 0666)\n"
         "\n"
         "Budget & retention options (0 = unlimited):\n"
         "  --budgets <file.yml>         Evaluate route performance budgets in Trends & /api/budgets\n"
@@ -313,6 +318,25 @@ std::string resolve_default_ui_dir(const char* argv0) {
     return "";
 }
 
+bool parse_octal_mode(std::string_view spec, mode_t& out) {
+    if (spec.empty() || spec.size() > 4) {
+        return false;
+    }
+    unsigned int val = 0;
+    for (const char c : spec) {
+        if (c < '0' || c > '7') {
+            return false;
+        }
+        val = (val << 3) | static_cast<unsigned int>(c - '0');
+    }
+    // Require owner rw (0600) and disallow special bits above 0777.
+    if (val > 0777U || (val & 0600U) != 0600U) {
+        return false;
+    }
+    out = static_cast<mode_t>(val);
+    return true;
+}
+
 bool parse_host_port(std::string_view spec, std::string& host, uint16_t& port) {
     const size_t colon = spec.rfind(':');
     if (colon == std::string_view::npos) {
@@ -368,10 +392,13 @@ int run_list(const std::string& db_path, size_t limit) {
 
 int main(int argc, char** argv) {
     std::string socket_path = "/tmp/php-inspector.sock";
+    mode_t socket_mode = 0666;
     std::string db_path = "inspector.db";
     std::string http_host = "127.0.0.1";
     uint16_t http_port = 9090;
     bool enable_http = true;
+    std::string auth_token;
+    bool auth_token_from_cli = false;
     std::string ui_dir = resolve_default_ui_dir(argc > 0 ? argv[0] : nullptr);
     bool quiet = false;
     bool list_mode = false;
@@ -389,6 +416,23 @@ int main(int argc, char** argv) {
         const std::string_view arg = argv[i];
         if (arg == "--socket" && i + 1 < argc) {
             socket_path = argv[++i];
+        } else if (arg == "--socket-mode" && i + 1 < argc) {
+            if (!parse_octal_mode(argv[++i], socket_mode)) {
+                std::fprintf(
+                    stderr,
+                    "Invalid --socket-mode value (expected octal 0600..0777 with owner rw): %s\n",
+                    argv[i]);
+                return 1;
+            }
+        } else if (arg == "--auth-token" && i + 1 < argc) {
+            auth_token = argv[++i];
+            auth_token_from_cli = true;
+            if (!inspectord::is_valid_auth_token(auth_token)) {
+                std::fprintf(
+                    stderr,
+                    "Invalid --auth-token (1..256 printable ASCII chars, no whitespace or ; , \" \\)\n");
+                return 1;
+            }
         } else if (arg == "--db" && i + 1 < argc) {
             db_path = argv[++i];
         } else if (arg == "--http" && i + 1 < argc) {
@@ -529,6 +573,9 @@ int main(int argc, char** argv) {
             if (i + 1 < argc && argv[i + 1][0] != '-') {
                 list_limit = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
             }
+        } else if (arg == "-V" || arg == "--version") {
+            std::printf("inspectord %s\n", INSPECTOR_VERSION_STR);
+            return 0;
         } else if (arg == "-h" || arg == "--help") {
             print_usage(argv[0]);
             return 0;
@@ -540,6 +587,19 @@ int main(int argc, char** argv) {
 
     if (list_mode) {
         return run_list(db_path, list_limit);
+    }
+
+    if (!auth_token_from_cli) {
+        if (const char* env_tok = std::getenv("INSPECTORD_AUTH_TOKEN");
+            env_tok != nullptr && env_tok[0] != '\0') {
+            auth_token = env_tok;
+            if (!inspectord::is_valid_auth_token(auth_token)) {
+                std::fprintf(
+                    stderr,
+                    "Invalid INSPECTORD_AUTH_TOKEN (1..256 printable ASCII chars, no whitespace or ; , \" \\)\n");
+                return 1;
+            }
+        }
     }
 
     // Standard OpenTelemetry environment variable fallbacks when CLI flags are not set.
@@ -671,12 +731,16 @@ int main(int argc, char** argv) {
     });
 
     if (enable_http) {
+        if (!auth_token.empty()) {
+            http_server.set_auth_token(auth_token);
+        }
         http_server.set_retention_policy(retention_policy);
         if (has_budgets) {
             http_server.set_budget_config(budgets_path, budget_config);
         }
         http_server.set_cleanup_stats_provider([&]() { return server.cleanup_stats(); });
         http_server.set_otlp_stats_provider([&]() { return otlp_bridge.stats(); });
+        http_server.set_server_stats_provider([&]() { return server.stats(); });
         server.set_clear_callback([&]() { http_server.clear_pending_sse(); });
         server.set_storage_callback([&](const inspectord::StorageMetrics& metrics,
                                         const inspectord::CleanupStats& cumulative,
@@ -690,7 +754,7 @@ int main(int argc, char** argv) {
         });
     }
 
-    if (!server.start(socket_path)) {
+    if (!server.start(socket_path, socket_mode)) {
         otlp_bridge.stop();
         return 1;
     }
@@ -701,12 +765,23 @@ int main(int argc, char** argv) {
             otlp_bridge.stop();
             return 1;
         }
+        if (http_server.bind_non_loopback() && auth_token.empty()) {
+            std::fprintf(
+                stderr,
+                "WARNING: inspectord HTTP API is bound to non-loopback address %s:%u without "
+                "--auth-token / INSPECTORD_AUTH_TOKEN!\n",
+                http_host.c_str(),
+                static_cast<unsigned>(http_server.bound_port()));
+            std::fflush(stderr);
+        }
         http_thread = std::thread([&]() { http_server.run(g_stop); });
     }
 
     if (!quiet) {
-        std::printf("inspectord listening on %s (db=%s)\n",
+        std::printf("inspectord %s listening on %s (mode=%04o, db=%s)\n",
+                    INSPECTOR_VERSION_STR,
                     socket_path.c_str(),
+                    static_cast<unsigned>(socket_mode),
                     db_path.c_str());
         const std::string max_t = retention_policy.max_traces == 0
                                       ? "unlimited"

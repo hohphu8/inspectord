@@ -1,5 +1,7 @@
 #pragma once
 
+#include <sys/types.h>
+
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -22,6 +24,9 @@ struct ServerStats {
     uint64_t storage_errors = 0;
     uint64_t timed_out_connections = 0;
     uint64_t dropped_overload = 0;
+    size_t queued_frames = 0;
+    size_t queued_bytes = 0;
+    size_t active_clients = 0;
 };
 
 using IngestCallback = std::function<void(int64_t trace_id,
@@ -47,7 +52,7 @@ public:
     Server(const Server&) = delete;
     Server& operator=(const Server&) = delete;
 
-    bool start(const std::string& socket_path);
+    bool start(const std::string& socket_path, mode_t socket_mode = 0666);
     void run(std::atomic<bool>& stop_flag);
     void stop() noexcept;
 
@@ -133,6 +138,9 @@ private:
     std::atomic<uint64_t> storage_errors_{0};
     std::atomic<uint64_t> timed_out_connections_{0};
     std::atomic<uint64_t> dropped_overload_{0};
+    std::atomic<size_t> queued_frames_gauge_{0};
+    std::atomic<size_t> queued_bytes_gauge_{0};
+    std::atomic<size_t> active_clients_gauge_{0};
     IngestCallback on_ingest_;
     ClearCallback on_clear_;
     StorageCallback on_storage_;

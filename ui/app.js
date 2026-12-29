@@ -146,6 +146,11 @@
     livePaused: false,
     pendingLiveTraces: [],
     liveNeedsResync: false,
+    sseSource: null,
+
+    // Authentication (CK29.3)
+    authRequired: false,
+    authenticated: true,
 
     // Storage retention (CK19)
     storage: null,
@@ -209,7 +214,13 @@
     quickFilters: document.getElementById("quick-filters"),
     btnRefresh: document.getElementById("btn-refresh"),
     btnClear: document.getElementById("btn-clear"),
+    btnLogout: document.getElementById("btn-logout"),
     btnShortcuts: document.getElementById("btn-shortcuts"),
+    authModal: document.getElementById("auth-modal"),
+    authForm: document.getElementById("auth-form"),
+    authTokenInput: document.getElementById("auth-token-input"),
+    authError: document.getElementById("auth-error"),
+    btnAuthSubmit: document.getElementById("btn-auth-submit"),
     btnToggleTrends: document.getElementById("btn-toggle-trends"),
     trendsView: document.getElementById("trends-view"),
     trendsScopeBadge: document.getElementById("trends-scope-badge"),
@@ -958,7 +969,7 @@
     const seq = state.baselineSeq;
 
     try {
-      const resp = await fetch(`/api/traces/${baseId}`, { signal: controller.signal });
+      const resp = await apiFetch(`/api/traces/${baseId}`, { signal: controller.signal });
       if (seq !== state.baselineSeq || !state.baseline || state.baseline.id !== baseId) return;
       if (resp.status === 404) {
         clearBaselineState();
@@ -1132,30 +1143,137 @@
 
   // The bridge can finish a timer flush or a retry without another storage event.
   let otlpTimer = null;
+  let authEpoch = 0;
   let healthPending = false;
-  async function fetchHealthOtlp() {
-    if (healthPending) return;
+  function disconnectSse() {
+    if (state.sseSource) {
+      state.sseSource.close();
+      state.sseSource = null;
+    }
+  }
+
+  function updateAuthUI() {
+    if (els.btnLogout) {
+      els.btnLogout.classList.toggle("hidden", !state.authRequired || !state.authenticated);
+    }
+    if (els.authModal) {
+      const showModal = state.authRequired && !state.authenticated;
+      els.authModal.classList.toggle("hidden", !showModal);
+      if (showModal && els.authTokenInput) {
+        els.authTokenInput.focus();
+      }
+    }
+  }
+
+  function handleUnauthorized(errMsg = "") {
+    state.authRequired = true;
+    state.authenticated = false;
     clearTimeout(otlpTimer);
+    disconnectSse();
+
+    // Invalidate outstanding responses before resetting either view.
+    ++authEpoch;
+    healthPending = false;
+    clearTimeout(filterTimer);
+    clearTimeout(state.storageFetchTimer);
+    state.storageFetchTimer = null;
+    ++state.storageSeq;
+    state.storage = null;
+    state.pendingDetailPin = null;
+    ++state.listSeq;
+    state.listAbort?.abort();
+    state.listAbort = null;
+    state.traces = [];
+    state.livePaused = false;
+    state.liveNeedsResync = false;
+    state.pendingLiveTraces = [];
+    closeTrends(false);
+    ++state.trendsSeq;
+    state.trendsAbort?.abort();
+    state.trendsAbort = null;
+    state.trendsInFlight = false;
+    state.trendsInFlightSilent = false;
+    state.trendsInFlightScope = null;
+    state.trendsData = null;
+    state.trendsDataScope = null;
+    state.trendsEndpoint = "";
+    state.trendsChartGeo = null;
+    state.trendsLoading = false;
+    state.trendsError = "";
+    clearBaselineState();
+    clearDetailState();
+    updatePauseButton();
+    renderTraceList();
+    renderStoragePanel();
+    renderOtlpBadge(null);
+    if (els.sseBadge) {
+      els.sseBadge.textContent = "locked";
+      els.sseBadge.className = "badge badge-warn";
+    }
+    if (els.authError) {
+      if (errMsg) {
+        els.authError.textContent = errMsg;
+        els.authError.classList.remove("hidden");
+      } else {
+        els.authError.textContent = "";
+        els.authError.classList.add("hidden");
+      }
+    }
+    updateAuthUI();
+  }
+
+  async function apiFetch(url, init) {
+    const epoch = authEpoch;
+    if (!state.authenticated && state.authRequired) throw new DOMException("Locked", "AbortError");
+    const resp = await fetch(url, init);
+    if (epoch !== authEpoch) throw new DOMException("Session ended", "AbortError");
+    if (resp.status === 401) {
+      handleUnauthorized();
+    }
+    return resp;
+  }
+
+  async function fetchHealthOtlp() {
+    if (healthPending || (state.authRequired && !state.authenticated)) return;
+    clearTimeout(otlpTimer);
+    const epoch = authEpoch;
     healthPending = true;
     let refresh = true;
     try {
-      const resp = await fetch("/api/health");
+      const resp = await apiFetch("/api/health");
       if (!resp.ok) return;
       const data = await resp.json();
+      if (epoch !== authEpoch) return;
+      if (data.auth_required && !("traces" in data)) {
+        handleUnauthorized();
+        refresh = false;
+        return;
+      }
+      // Recover the sign-out control if the initial status probe failed.
+      if (data.auth_required && !state.authRequired) {
+        state.authRequired = true;
+        state.authenticated = true;
+        updateAuthUI();
+      }
       renderOtlpBadge(data.otlp);
       refresh = Boolean(data.otlp && data.otlp.enabled);
     } catch (_) {
       // Retry after transient network errors.
     } finally {
-      healthPending = false;
-      if (refresh) otlpTimer = setTimeout(fetchHealthOtlp, 2000);
+      if (epoch === authEpoch) {
+        healthPending = false;
+        if (refresh && (!state.authRequired || state.authenticated)) {
+          otlpTimer = setTimeout(fetchHealthOtlp, 2000);
+        }
+      }
     }
   }
 
   async function fetchStorage() {
+    if (state.authRequired && !state.authenticated) return;
     const seq = ++state.storageSeq;
     try {
-      const resp = await fetch("/api/storage");
+      const resp = await apiFetch("/api/storage");
       if (!resp.ok) return;
       const data = await resp.json();
       if (seq !== state.storageSeq) return;
@@ -1183,7 +1301,7 @@
       els.btnStorageClean.textContent = "...";
     }
     try {
-      const resp = await fetch("/api/storage/cleanup", { method: "POST" });
+      const resp = await apiFetch("/api/storage/cleanup", { method: "POST" });
       if (!resp.ok) {
         showToast(`Storage cleanup failed (HTTP ${resp.status})`);
         return;
@@ -1236,7 +1354,7 @@
     if (!traceId) return;
     const method = desiredPinned ? "POST" : "DELETE";
     try {
-      const resp = await fetch(`/api/traces/${traceId}/pin`, { method });
+      const resp = await apiFetch(`/api/traces/${traceId}/pin`, { method });
       if (!resp.ok) {
         showToast(`Failed to ${desiredPinned ? "pin" : "unpin"} trace #${traceId} (HTTP ${resp.status})`);
         return;
@@ -1427,7 +1545,7 @@
         }
       } else if (verifyMissing) {
         try {
-          const r = await fetch(`/api/traces/${selId}`);
+          const r = await apiFetch(`/api/traces/${selId}`);
           if (state.selectedId === selId) {
             if (r.status === 404) {
               if (state.baseline && state.baseline.id === selId) {
@@ -1457,7 +1575,7 @@
       const inList = state.traces.some((t) => t.id === baseId);
       if (!inList) {
         try {
-          const r = await fetch(`/api/traces/${baseId}`);
+          const r = await apiFetch(`/api/traces/${baseId}`);
           if (r.status === 404 && state.baseline && state.baseline.id === baseId) {
             clearBaselineState();
             renderTraceList();
@@ -1488,7 +1606,7 @@
     if (state.quickFilter === "redis") qs.set("redis", "1");
 
     try {
-      const resp = await fetch(`/api/traces?${qs.toString()}`, { signal: controller.signal });
+      const resp = await apiFetch(`/api/traces?${qs.toString()}`, { signal: controller.signal });
       if (seq !== state.listSeq) return;
       if (!resp.ok) return;
       const data = await resp.json();
@@ -1982,7 +2100,7 @@
     renderTraceList();
 
     try {
-      const resp = await fetch(`/api/traces/${id}`, { signal: controller.signal });
+      const resp = await apiFetch(`/api/traces/${id}`, { signal: controller.signal });
       if (seq !== state.requestSeq || state.selectedId !== id) return;
       if (!resp.ok) {
         state.detail = null;
@@ -5177,7 +5295,7 @@
     renderCompare();
 
     try {
-      const resp = await fetch(`/api/compare?base=${baseId}&target=${targetId}`, {
+      const resp = await apiFetch(`/api/compare?base=${baseId}&target=${targetId}`, {
         signal: controller.signal,
       });
       if (seq !== state.compareSeq) return;
@@ -6218,7 +6336,7 @@
     }
 
     try {
-      const resp = await fetch(`/api/trends?${qs.toString()}`, { signal: controller.signal });
+      const resp = await apiFetch(`/api/trends?${qs.toString()}`, { signal: controller.signal });
       if (seq !== state.trendsSeq) return;
       if (silent && state.livePaused) return;
       if (!resp.ok) {
@@ -6855,16 +6973,45 @@
   // ---- SSE Live Stream ----
 
   function connectSse() {
+    disconnectSse();
+    if (state.authRequired && !state.authenticated) {
+      els.sseBadge.textContent = "locked";
+      els.sseBadge.className = "badge badge-warn";
+      return;
+    }
     const es = new EventSource("/api/events");
+    state.sseSource = es;
     es.onopen = () => {
+      if (state.sseSource !== es) return;
       els.sseBadge.textContent = "live";
       els.sseBadge.className = "badge badge-ok";
     };
-    es.onerror = () => {
+    es.onerror = async () => {
+      if (state.sseSource !== es) return;
+      if (state.authRequired && !state.authenticated) {
+        disconnectSse();
+        els.sseBadge.textContent = "locked";
+        els.sseBadge.className = "badge badge-warn";
+        return;
+      }
       els.sseBadge.textContent = "reconnecting";
       els.sseBadge.className = "badge badge-warn";
+      if (state.authRequired) {
+        try {
+          const r = await fetch("/api/auth/status");
+          if (r.ok) {
+            const st = await r.json();
+            if (state.sseSource === es && st.auth_required && !st.authenticated) {
+              handleUnauthorized();
+            }
+          }
+        } catch (_) {
+          // Transient disconnect; keep EventSource reconnecting.
+        }
+      }
     };
     es.addEventListener("trace", (ev) => {
+      if (state.sseSource !== es) return;
       try {
         const t = JSON.parse(ev.data);
         if (state.livePaused) {
@@ -6898,6 +7045,7 @@
       }
     });
     es.addEventListener("storage", (ev) => {
+      if (state.sseSource !== es) return;
       try {
         ++state.storageSeq;
         const data = JSON.parse(ev.data);
@@ -6988,7 +7136,7 @@
     refreshDiagnosisUI();
 
     try {
-      const resp = await fetch(`/api/traces/${traceId}/diagnosis`, { signal: controller.signal });
+      const resp = await apiFetch(`/api/traces/${traceId}/diagnosis`, { signal: controller.signal });
       if (seq !== state.diagnosisSeq || state.selectedId !== traceId) return;
       if (!resp.ok) {
         state.diagnosisError = `Diagnosis request failed (HTTP ${resp.status}).`;
@@ -8159,7 +8307,7 @@
     let clearRes = null;
     try {
       const url = includePinned ? "/api/traces?include_pinned=1" : "/api/traces";
-      const resp = await fetch(url, { method: "DELETE" });
+      const resp = await apiFetch(url, { method: "DELETE" });
       if (!resp.ok) {
         showToast(`Failed to clear traces (HTTP ${resp.status})`);
         return;
@@ -9112,6 +9260,9 @@
   }
 
   window.addEventListener("keydown", (e) => {
+    if (els.authModal && !els.authModal.classList.contains("hidden")) {
+      return;
+    }
     // Ctrl/Cmd + B toggles Requests sidebar anywhere
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
       e.preventDefault();
@@ -9377,7 +9528,7 @@
     if (state.activeTab === "distributed") renderDistributed();
 
     try {
-      const resp = await fetch(`/api/distributed/${encodeURIComponent(traceId)}`, {
+      const resp = await apiFetch(`/api/distributed/${encodeURIComponent(traceId)}`, {
         signal: controller.signal,
       });
       if (seq !== state.distributedSeq) return;
@@ -9575,9 +9726,94 @@
     });
   }
 
-  applySidebarState();
-  applyViewModeUI();
-  fetchTraces();
-  fetchStorage();
-  connectSse();
+  async function initAuthAndBoot() {
+    applySidebarState();
+    applyViewModeUI();
+    try {
+      const resp = await fetch("/api/auth/status");
+      if (resp.ok) {
+        const st = await resp.json();
+        state.authRequired = Boolean(st.auth_required);
+        state.authenticated = Boolean(st.authenticated);
+      }
+    } catch (_) {
+      // Fallback to unauthenticated boot if status check fails transiently.
+    }
+    updateAuthUI();
+    if (state.authRequired && !state.authenticated) {
+      els.sseBadge.textContent = "locked";
+      els.sseBadge.className = "badge badge-warn";
+      return;
+    }
+    fetchTraces();
+    fetchStorage();
+    connectSse();
+  }
+
+  if (els.authForm) {
+    els.authForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const token = els.authTokenInput ? els.authTokenInput.value.trim() : "";
+      if (!token) return;
+      if (els.btnAuthSubmit) els.btnAuthSubmit.disabled = true;
+      if (els.authError) {
+        els.authError.textContent = "";
+        els.authError.classList.add("hidden");
+      }
+      try {
+        const resp = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token }),
+        });
+        if (resp.ok) {
+          if (els.authTokenInput) els.authTokenInput.value = "";
+          state.authenticated = true;
+          updateAuthUI();
+          fetchTraces();
+          fetchStorage();
+          connectSse();
+          showToast("Signed in");
+        } else {
+          if (els.authError) {
+            els.authError.textContent = resp.status === 401
+              ? "Invalid authentication token."
+              : "Sign-in failed. Check inspectord status and retry.";
+            els.authError.classList.remove("hidden");
+          }
+          if (els.authTokenInput) {
+            els.authTokenInput.focus();
+            els.authTokenInput.select();
+          }
+        }
+      } catch (_) {
+        if (els.authError) {
+          els.authError.textContent = "Connection failed. Check inspectord status.";
+          els.authError.classList.remove("hidden");
+        }
+      } finally {
+        if (els.btnAuthSubmit) els.btnAuthSubmit.disabled = false;
+      }
+    });
+  }
+
+  if (els.btnLogout) {
+    els.btnLogout.addEventListener("click", async () => {
+      els.btnLogout.disabled = true;
+      try {
+        const resp = await fetch("/api/auth/logout", { method: "POST" });
+        if (!resp.ok || (await resp.json()).authenticated !== false) {
+          throw new Error("Sign-out was not confirmed");
+        }
+        handleUnauthorized();
+        showToast("Signed out");
+      } catch (_) {
+        showToast("Sign-out failed. Your session may still be active. Please retry.");
+      } finally {
+        els.btnLogout.disabled = false;
+      }
+    });
+  }
+
+  initAuthAndBoot();
 })();

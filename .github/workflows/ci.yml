@@ -96,12 +96,13 @@ jobs:
           ./bin/inspector-doctor --php php${{ matrix.php }} --no-daemon --json
           PHP=php${{ matrix.php }} ./examples/demo/run-local.sh --smoke
 
-      - name: Run live MariaDB and PostgreSQL instrumentation suites
+      - name: Run live MariaDB, PostgreSQL, and 100k worker stress suites
         if: matrix.php == '8.4'
         run: |
           sudo apt-get install -y mariadb-server postgresql
           PHP=php8.4 make test-mysqli
           PHP=php8.4 make test-pgsql
+          PHP=php8.4 make test-worker
 
       - name: Run CK26 performance budget gate smoke and publish summary
         if: matrix.php == '8.4'

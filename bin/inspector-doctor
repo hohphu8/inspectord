@@ -13,6 +13,7 @@ DAEMON_BIN=""
 DUMP_BIN=""
 SOCKET_PATH=""
 HTTP_URL="http://127.0.0.1:9090"
+AUTH_TOKEN="${INSPECTORD_AUTH_TOKEN:-}"
 CHECK_DAEMON=1
 JSON_MODE=0
 
@@ -27,6 +28,7 @@ Options:
   --dump-bin PATH    Path to inspector-dump binary (default: ./build/cli/inspector-dump or PATH)
   --socket PATH      Unix domain socket path (default: PHP INI inspector.socket or /tmp/php-inspector.sock)
   --http URL         inspectord HTTP base URL (default: http://127.0.0.1:9090)
+  --auth-token TOK   Bearer token for protected inspectord HTTP API (or INSPECTORD_AUTH_TOKEN)
   --no-daemon        Skip live daemon socket and HTTP API checks
   --json             Emit machine-readable JSON diagnostics
   -h, --help         Show this help message
@@ -41,6 +43,7 @@ while [[ $# -gt 0 ]]; do
         --dump-bin) DUMP_BIN="${2:-}"; shift 2 ;;
         --socket) SOCKET_PATH="${2:-}"; shift 2 ;;
         --http) HTTP_URL="${2:-}"; shift 2 ;;
+        --auth-token) AUTH_TOKEN="${2:-}"; shift 2 ;;
         --no-daemon) CHECK_DAEMON=0; shift ;;
         --json) JSON_MODE=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -101,6 +104,7 @@ export INSPECTOR_DOCTOR_DAEMON="$DAEMON_BIN"
 export INSPECTOR_DOCTOR_DUMP="$DUMP_BIN"
 export INSPECTOR_DOCTOR_SOCKET="$SOCKET_PATH"
 export INSPECTOR_DOCTOR_HTTP="$HTTP_URL"
+export INSPECTOR_DOCTOR_AUTH_TOKEN="$AUTH_TOKEN"
 export INSPECTOR_DOCTOR_CHECK_DAEMON="$CHECK_DAEMON"
 export INSPECTOR_DOCTOR_JSON="$JSON_MODE"
 
@@ -111,6 +115,7 @@ $daemonBin = getenv("INSPECTOR_DOCTOR_DAEMON") ?: "";
 $dumpBin = getenv("INSPECTOR_DOCTOR_DUMP") ?: "";
 $socketOverride = getenv("INSPECTOR_DOCTOR_SOCKET") ?: "";
 $httpUrl = rtrim(getenv("INSPECTOR_DOCTOR_HTTP") ?: "http://127.0.0.1:9090", "/");
+$authToken = (string) getenv("INSPECTOR_DOCTOR_AUTH_TOKEN");
 $checkDaemon = (getenv("INSPECTOR_DOCTOR_CHECK_DAEMON") !== "0");
 $jsonMode = (getenv("INSPECTOR_DOCTOR_JSON") === "1");
 
@@ -148,7 +153,7 @@ if ($verId >= 80200 && $verId < 80600) {
 }
 
 if (PHP_ZTS) {
-    $add("php_thread_safety", "warn", "ZTS build detected; NTS is the primary tested build in v0.3", "Use PHP NTS (CLI/FPM) for lowest risk.");
+    $add("php_thread_safety", "warn", "ZTS build detected; NTS is the primary tested build in v1.0", "Use PHP NTS (CLI/FPM) for lowest risk.");
 } else {
     $add("php_thread_safety", "pass", "NTS build");
 }
@@ -231,7 +236,7 @@ if ($loaded) {
 
 // 5. Companion PHP extensions
 $companions = [];
-foreach (["curl", "PDO", "pdo_sqlite", "pdo_mysql", "mysqli", "redis", "Zend OPcache"] as $c) {
+foreach (["curl", "PDO", "pdo_sqlite", "pdo_mysql", "mysqli", "pgsql", "redis", "Zend OPcache"] as $c) {
     $companions[$c] = extension_loaded($c);
 }
 $loadedList = array_keys(array_filter($companions));
@@ -289,22 +294,43 @@ if ($checkDaemon) {
         $add("daemon_socket", "warn", "{$effectiveSocket} not found (inspectord not running?)", "Start inspectord with `--socket {$effectiveSocket}` or pass --no-daemon.");
     }
 
-    $ctx = stream_context_create(["http" => ["timeout" => 1.5, "ignore_errors" => true]]);
+    $httpOpts = ["timeout" => 1.5, "ignore_errors" => true];
+    if ($authToken !== "") {
+        $httpOpts["header"] = "Authorization: Bearer {$authToken}\r\n";
+    }
+    $ctx = stream_context_create(["http" => $httpOpts]);
     $healthRaw = @file_get_contents("{$httpUrl}/api/health", false, $ctx);
     $health = is_string($healthRaw) ? json_decode($healthRaw, true) : null;
     if (is_array($health) && !empty($health["status"])) {
-        $traceCount = $health["traces"] ?? $health["trace_count"] ?? 0;
-        $add("daemon_http", "pass", "{$httpUrl}/api/health ok (traces={$traceCount})");
-
-        $storageRaw = @file_get_contents("{$httpUrl}/api/storage", false, $ctx);
-        $storage = is_string($storageRaw) ? json_decode($storageRaw, true) : null;
-        $metrics = $storage["metrics"] ?? null;
-        if (isset($metrics["disk_bytes"], $metrics["pinned_count"])) {
-            $mb = round((int) $metrics["disk_bytes"] / 1048576, 2);
-            $pinned = (int) $metrics["pinned_count"];
-            $add("daemon_storage", "pass", "disk={$mb} MiB, pinned={$pinned}");
+        $authReq = !empty($health["auth_required"]);
+        $nonLoopback = !empty($health["bind_non_loopback"]);
+        $hasFullHealth = array_key_exists("traces", $health) || array_key_exists("trace_count", $health);
+        if ($authReq && !$hasFullHealth) {
+            $add("daemon_http", "warn", "{$httpUrl}/api/health reachable (auth required; pass --auth-token or INSPECTORD_AUTH_TOKEN for full diagnostics)");
         } else {
-            $add("daemon_storage", "warn", "{$httpUrl}/api/storage did not return storage metrics");
+            $traceCount = $health["traces"] ?? $health["trace_count"] ?? 0;
+            $verStr = isset($health["version"]) ? ", version={$health["version"]}" : "";
+            $authStr = $authReq ? ", auth=on" : "";
+            $add("daemon_http", "pass", "{$httpUrl}/api/health ok (traces={$traceCount}{$verStr}{$authStr})");
+
+            if (!$authReq && !is_bool($health["bind_non_loopback"] ?? null)) {
+                $add("daemon_security", "warn", "Daemon health does not report HTTP bind scope.");
+            } elseif ($nonLoopback && !$authReq) {
+                $add("daemon_security", "warn", "inspectord HTTP API is exposed on a non-loopback address without --auth-token", "Pass --auth-token or set INSPECTORD_AUTH_TOKEN when binding non-loopback.");
+            } else {
+                $add("daemon_security", "pass", $authReq ? "Bearer/cookie auth enabled" : "Loopback-only HTTP bind");
+            }
+
+            $storageRaw = @file_get_contents("{$httpUrl}/api/storage", false, $ctx);
+            $storage = is_string($storageRaw) ? json_decode($storageRaw, true) : null;
+            $metrics = $storage["metrics"] ?? null;
+            if (isset($metrics["disk_bytes"], $metrics["pinned_count"])) {
+                $mb = round((int) $metrics["disk_bytes"] / 1048576, 2);
+                $pinned = (int) $metrics["pinned_count"];
+                $add("daemon_storage", "pass", "disk={$mb} MiB, pinned={$pinned}");
+            } else {
+                $add("daemon_storage", "warn", "{$httpUrl}/api/storage did not return storage metrics");
+            }
         }
     } else {
         $add("daemon_http", "warn", "{$httpUrl}/api/health unreachable", "Start inspectord with `--http 127.0.0.1:9090 --ui-dir ./ui` or pass --http URL.");

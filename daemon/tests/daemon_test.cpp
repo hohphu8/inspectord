@@ -412,6 +412,8 @@ void test_http_api_and_sse() {
         sse_buf.append(tmp, static_cast<size_t>(n));
     }
 
+    CHECK(sse_buf.find("Cache-Control: no-store\r\n") != std::string::npos);
+
     inspectord::StoredTraceSummary live_msg;
     live_msg.id = 2;
     live_msg.pid = 5002;
@@ -4146,6 +4148,244 @@ void test_pgsql_and_async_sql_api_ck29_1() {
     remove_db_files(db_path);
 }
 
+void test_production_hardening_ck29_3() {
+    // 1. Auth token & bind host validators
+    CHECK(inspectord::is_valid_auth_token("tok_abc-123.XYZ"));
+    CHECK(!inspectord::is_valid_auth_token(""));
+    CHECK(!inspectord::is_valid_auth_token("has space"));
+    CHECK(!inspectord::is_valid_auth_token("bad;cookie"));
+    CHECK(!inspectord::is_valid_auth_token("bad\r\nheader"));
+    CHECK(!inspectord::is_valid_auth_token(std::string(257, 'a')));
+    CHECK(inspectord::is_loopback_bind_host("127.0.0.1"));
+    CHECK(inspectord::is_loopback_bind_host("127.0.1.1"));
+    CHECK(inspectord::is_loopback_bind_host("localhost"));
+    CHECK(inspectord::is_loopback_bind_host("::1"));
+    CHECK(!inspectord::is_loopback_bind_host("0.0.0.0"));
+    CHECK(!inspectord::is_loopback_bind_host("192.168.1.10"));
+
+    const std::string base = "/tmp/inspectord_ck293_" + std::to_string(::getpid());
+    const std::string sock_path = base + ".sock";
+    const std::string db_path = base + ".db";
+    ::unlink(sock_path.c_str());
+    ::unlink((sock_path + ".lock").c_str());
+    remove_db_files(db_path);
+
+    inspectord::Storage storage;
+    CHECK(storage.open(db_path));
+
+    // 2. Hardened Unix socket mode (0600) + adversarial frames resilience
+    inspectord::Server server(storage);
+    CHECK(server.start(sock_path, 0600));
+    struct stat st {};
+    CHECK(::stat(sock_path.c_str(), &st) == 0);
+    CHECK((st.st_mode & 0777) == 0600);
+    struct stat lock_st {};
+    CHECK(::stat((sock_path + ".lock").c_str(), &lock_st) == 0);
+    CHECK((lock_st.st_mode & 0777) == 0600);
+
+    std::atomic<bool> stop_flag{false};
+    std::thread srv_thread([&]() { server.run(stop_flag); });
+
+    auto send_raw_unix = [&](const void* data, size_t len) {
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(fd >= 0);
+        struct sockaddr_un addr {};
+        addr.sun_family = AF_UNIX;
+        std::memcpy(addr.sun_path, sock_path.data(), sock_path.size() + 1);
+        const socklen_t alen =
+            static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + sock_path.size() + 1);
+        CHECK(::connect(fd, reinterpret_cast<const struct sockaddr*>(&addr), alen) == 0);
+        const ssize_t n = ::send(fd, data, len, MSG_NOSIGNAL);
+        CHECK(n == static_cast<ssize_t>(len));
+        ::close(fd);
+    };
+
+    // Zero-length frame
+    const uint32_t zero_len = 0;
+    send_raw_unix(&zero_len, sizeof(zero_len));
+    // Oversized frame (> kMaxWireFrameBytes)
+    const uint32_t huge_len = static_cast<uint32_t>(inspector::kMaxWireFrameBytes + 128);
+    send_raw_unix(&huge_len, sizeof(huge_len));
+    // Truncated payload (declares 64 bytes, sends 8)
+    uint8_t trunc_buf[12]{};
+    const uint32_t decl_len = 64;
+    std::memcpy(trunc_buf, &decl_len, 4);
+    send_raw_unix(trunc_buf, sizeof(trunc_buf));
+    // Garbage payload of valid size
+    uint8_t garbage_buf[20]{};
+    const uint32_t garb_len = 16;
+    std::memcpy(garbage_buf, &garb_len, 4);
+    std::memset(garbage_buf + 4, 0xAA, 16);
+    send_raw_unix(garbage_buf, sizeof(garbage_buf));
+
+    // Wait for daemon to account all 4 invalid frames, then verify valid frame still ingests
+    for (int i = 0; i < 60 && server.stats().invalid_frames < 4; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    CHECK(server.stats().invalid_frames >= 4);
+
+    // Send one valid trace via standard transport
+    {
+        inspector::Runtime rt;
+        CHECK(rt.init(64));
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+        const uint32_t fn = rt.intern_symbol(0x111, "App", "hardened", "/app/H.php", 5, 0);
+        rt.on_func_begin(0xA1, fn, 0);
+        rt.on_func_end(0xA1, 0);
+        inspector::RequestMeta meta{};
+        meta.method = "GET";
+        meta.uri = "/hardened-ok";
+        meta.socket_path = sock_path;
+        rt.on_request_end(meta);
+        rt.shutdown();
+    }
+    for (int i = 0; i < 60 && server.stats().ingested_traces < 1; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    CHECK(server.stats().ingested_traces == 1);
+
+    // 3. HTTP auth, HttpOnly SameSite=Strict cookie, CSRF defense, security headers, malformed reqs
+    inspectord::HttpServer http;
+    const std::string secret = "sec-tok_99.ok";
+    http.set_auth_token(secret);
+    http.set_server_stats_provider([&]() { return server.stats(); });
+    CHECK(http.start("127.0.0.1", 0, db_path, ""));
+    CHECK(!http.bind_non_loopback());
+    CHECK(http.auth_required());
+    const uint16_t port = http.bound_port();
+    std::thread http_thread([&]() { http.run(stop_flag); });
+
+    const std::string host_hdr = "127.0.0.1:" + std::to_string(port);
+
+    // Static shell '/' is reachable and carries security headers
+    const std::string root_resp = http_request_local(
+        port, "GET / HTTP/1.1\r\nHost: " + host_hdr + "\r\n\r\n");
+    CHECK(root_resp.find("200 OK") != std::string::npos);
+    CHECK(root_resp.find("X-Content-Type-Options: nosniff") != std::string::npos);
+    CHECK(root_resp.find("X-Frame-Options: DENY") != std::string::npos);
+    CHECK(root_resp.find("Referrer-Policy: no-referrer") != std::string::npos);
+
+    // Unauthenticated /api/auth/status
+    const std::string auth_st0 = http_request_local(
+        port, "GET /api/auth/status HTTP/1.1\r\nHost: " + host_hdr + "\r\n\r\n");
+    CHECK(auth_st0.find("200 OK") != std::string::npos);
+    CHECK(auth_st0.find("\"auth_required\":true") != std::string::npos);
+    CHECK(auth_st0.find("\"authenticated\":false") != std::string::npos);
+
+    // Unauthenticated /api/health returns minimal probe without leaking traces/ingest/otlp
+    const std::string health_anon = http_request_local(
+        port, "GET /api/health HTTP/1.1\r\nHost: " + host_hdr + "\r\n\r\n");
+    CHECK(health_anon.find("200 OK") != std::string::npos);
+    CHECK(health_anon.find("\"status\":\"ok\"") != std::string::npos);
+    CHECK(health_anon.find("\"auth_required\":true") != std::string::npos);
+    CHECK(health_anon.find("\"traces\"") == std::string::npos);
+    CHECK(health_anon.find("\"ingest\"") == std::string::npos);
+    CHECK(health_anon.find("\"otlp\"") == std::string::npos);
+
+    // Unauthenticated protected endpoints return 401 + WWW-Authenticate
+    for (const char* ep : {"/api/traces", "/api/storage", "/api/events", "/api/trends"}) {
+        const std::string r = http_request_local(
+            port, std::string("GET ") + ep + " HTTP/1.1\r\nHost: " + host_hdr + "\r\n\r\n");
+        CHECK(r.find("401 Unauthorized") != std::string::npos);
+        CHECK(r.find("WWW-Authenticate: Bearer") != std::string::npos);
+    }
+
+    // Wrong Bearer token -> 401
+    const std::string wrong_b = http_request_local(
+        port,
+        "GET /api/traces HTTP/1.1\r\nHost: " + host_hdr +
+            "\r\nAuthorization: Bearer wrong-secret\r\n\r\n");
+    CHECK(wrong_b.find("401 Unauthorized") != std::string::npos);
+
+    // Cross-origin CSRF rejection (403) on mutating endpoints (even with valid Bearer token)
+    const std::string csrf_del = http_request_local(
+        port,
+        "DELETE /api/traces HTTP/1.1\r\nHost: " + host_hdr +
+            "\r\nOrigin: https://evil.example\r\nAuthorization: Bearer " + secret + "\r\n\r\n");
+    CHECK(csrf_del.find("403 Forbidden") != std::string::npos);
+    const std::string csrf_null = http_request_local(
+        port,
+        "POST /api/storage/cleanup HTTP/1.1\r\nHost: " + host_hdr +
+            "\r\nOrigin: null\r\nAuthorization: Bearer " + secret + "\r\n\r\n");
+    CHECK(csrf_null.find("403 Forbidden") != std::string::npos);
+
+    // Same-origin POST /api/auth/login with JSON body -> sets HttpOnly SameSite=Strict cookie
+    const std::string login_body = "{\"token\":\"" + secret + "\"}";
+    const std::string login_ok = http_request_local(
+        port,
+        "POST /api/auth/login HTTP/1.1\r\nHost: " + host_hdr + "\r\nOrigin: http://" + host_hdr +
+            "\r\nContent-Type: application/json\r\nContent-Length: " +
+            std::to_string(login_body.size()) + "\r\n\r\n" + login_body);
+    CHECK(login_ok.find("200 OK") != std::string::npos);
+    CHECK(login_ok.find("Set-Cookie: inspectord_token=" + secret +
+                        "; HttpOnly; SameSite=Strict; Path=/") != std::string::npos);
+
+    // Cookie auth grants access to /api/auth/status, /api/traces, and full /api/health
+    const std::string cookie_hdr = "Cookie: foo=bar; inspectord_token=" + secret + "\r\n";
+    const std::string auth_st1 = http_request_local(
+        port, "GET /api/auth/status HTTP/1.1\r\nHost: " + host_hdr + "\r\n" + cookie_hdr + "\r\n");
+    CHECK(auth_st1.find("\"authenticated\":true") != std::string::npos);
+
+    const std::string traces_cookie = http_request_local(
+        port, "GET /api/traces HTTP/1.1\r\nHost: " + host_hdr + "\r\n" + cookie_hdr + "\r\n");
+    CHECK(traces_cookie.find("200 OK") != std::string::npos);
+    CHECK(traces_cookie.find("/hardened-ok") != std::string::npos);
+
+    // Bearer auth grants full /api/health telemetry including ingest & http counters
+    const std::string health_auth = http_request_local(
+        port,
+        "GET /api/health HTTP/1.1\r\nHost: " + host_hdr + "\r\nAuthorization: Bearer " + secret +
+            "\r\n\r\n");
+    CHECK(health_auth.find("200 OK") != std::string::npos);
+    CHECK(health_auth.find("\"version\":\"") != std::string::npos);
+    CHECK(health_auth.find("\"traces\":1") != std::string::npos);
+    CHECK(health_auth.find("\"invalid_frames\":4") != std::string::npos);
+    CHECK(health_auth.find("\"csrf_rejections\":2") != std::string::npos);
+    CHECK(health_auth.find("\"auth_failures\":") != std::string::npos);
+
+    // Logout clears cookie
+    const std::string logout_resp = http_request_local(
+        port,
+        "POST /api/auth/logout HTTP/1.1\r\nHost: " + host_hdr + "\r\nOrigin: http://" + host_hdr +
+            "\r\n" + cookie_hdr + "\r\n");
+    CHECK(logout_resp.find("200 OK") != std::string::npos);
+    CHECK(logout_resp.find("Max-Age=0") != std::string::npos);
+
+    // Malformed HTTP requests: NUL byte -> 400; oversized Content-Length -> 413; >64KiB headers -> 431
+    {
+        std::string nul_req = "GET /api/health HTTP/1.1\r\nHost: " + host_hdr + "\r\nX-Bad: a";
+        nul_req.push_back('\0');
+        nul_req.append("b\r\n\r\n");
+        const std::string r_nul = http_request_local(port, nul_req);
+        CHECK(r_nul.find("400 Bad Request") != std::string::npos);
+    }
+    {
+        const std::string r_413 = http_request_local(
+            port,
+            "POST /api/auth/login HTTP/1.1\r\nHost: " + host_hdr +
+                "\r\nContent-Length: 99999\r\n\r\n");
+        CHECK(r_413.find("413 Payload Too Large") != std::string::npos);
+    }
+    {
+        std::string big_hdr = "GET /api/health HTTP/1.1\r\nHost: " + host_hdr + "\r\nX-Big: ";
+        big_hdr.append(inspectord::HttpServer::kMaxHttpRequestBytes + 256, 'A');
+        big_hdr.append("\r\n\r\n");
+        const std::string r_431 = http_request_local(port, big_hdr);
+        CHECK(r_431.find("431 Request Header Fields Too Large") != std::string::npos);
+    }
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    http.wakeup();
+    http_thread.join();
+    http.stop();
+    srv_thread.join();
+    server.stop();
+    storage.close();
+    ::unlink(sock_path.c_str());
+    ::unlink((sock_path + ".lock").c_str());
+    remove_db_files(db_path);
+}
+
 }  // namespace
 
 int main() {
@@ -4174,6 +4414,7 @@ int main() {
     test_otel_export_api_ck28_1();
     test_otlp_bridge_async_batch_retry_and_fail_open_ck28_2();
     test_pgsql_and_async_sql_api_ck29_1();
+    test_production_hardening_ck29_3();
     std::puts("inspectord_test: all tests passed");
     return 0;
 }

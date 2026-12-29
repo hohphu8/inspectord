@@ -26,6 +26,7 @@
       <button id="btn-toggle-trends" class="btn" title="Toggle Performance Trends dashboard (T)">Trends</button>
       <button id="btn-refresh" class="btn" title="Refresh trace list (R)">Refresh</button>
       <button id="btn-clear" class="btn btn-danger" title="Clear unpinned traces (Shift+Click to also clear pinned traces)">Clear</button>
+      <button id="btn-logout" class="btn btn-sm hidden" title="Sign out of inspectord">Sign out</button>
       <button id="btn-shortcuts" class="btn btn-icon" title="Keyboard shortcuts (?)">?</button>
     </div>
   </header>
@@ -593,6 +594,22 @@
           <div class="shortcut-row"><span>Toggle this help</span><span><kbd>?</kbd></span></div>
         </div>
       </div>
+    </div>
+  </div>
+
+  <div id="auth-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Authentication required">
+    <div class="modal-card auth-card">
+      <div class="modal-head">
+        <span>Authentication Required</span>
+      </div>
+      <form id="auth-form" class="auth-form">
+        <p class="muted auth-hint">This <code>inspectord</code> instance requires a Bearer token (<code>--auth-token</code> / <code>INSPECTORD_AUTH_TOKEN</code>).</p>
+        <input id="auth-token-input" class="auth-input" type="password" placeholder="Enter authentication token..." autocomplete="current-password" required>
+        <div id="auth-error" class="auth-error hidden" role="alert"></div>
+        <div class="auth-actions">
+          <button id="btn-auth-submit" class="btn btn-primary" type="submit">Sign In</button>
+        </div>
+      </form>
     </div>
   </div>
 

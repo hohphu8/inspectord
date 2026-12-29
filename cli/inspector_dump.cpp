@@ -1565,6 +1565,10 @@ int main(int argc, char** argv) {
     }
 
     const std::string_view path = argv[1];
+    if (path == "--version" || path == "-V") {
+        std::printf("inspector-dump %s\n", INSPECTOR_VERSION_STR);
+        return 0;
+    }
     if (path == "--help" || path == "-h") {
         print_usage(stdout, argv[0]);
         return 0;

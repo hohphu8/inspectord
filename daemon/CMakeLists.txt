@@ -21,7 +21,7 @@ target_link_libraries(inspectord_lib
 )
 
 target_compile_definitions(inspectord_lib
-    PRIVATE
+    PUBLIC
         INSPECTOR_VERSION_STR="${PROJECT_VERSION}"
 )
 

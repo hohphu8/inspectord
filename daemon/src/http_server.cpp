@@ -479,7 +479,7 @@ void send_http_response(int fd,
                         const char* content_type,
                         std::string_view body,
                         const char* extra_headers = nullptr) {
-    char hdr[512];
+    char hdr[1024];
     const int n = std::snprintf(
         hdr,
         sizeof(hdr),
@@ -487,6 +487,9 @@ void send_http_response(int fd,
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n"
         "Cache-Control: no-store\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "X-Frame-Options: DENY\r\n"
+        "Referrer-Policy: no-referrer\r\n"
         "Connection: close\r\n"
         "%s"
         "\r\n",
@@ -495,12 +498,304 @@ void send_http_response(int fd,
         content_type,
         body.size(),
         extra_headers != nullptr ? extra_headers : "");
-    if (n > 0) {
+    if (n > 0 && static_cast<size_t>(n) < sizeof(hdr)) {
         (void)send_all(fd, hdr, static_cast<size_t>(n));
     }
     if (!body.empty()) {
         (void)send_all(fd, body.data(), body.size());
     }
+}
+
+std::string_view trim_http_ows(std::string_view s) noexcept {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) {
+        s.remove_suffix(1);
+    }
+    return s;
+}
+
+bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        const unsigned char ca = static_cast<unsigned char>(a[i]);
+        const unsigned char cb = static_cast<unsigned char>(b[i]);
+        const unsigned char la = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + 32) : ca;
+        const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + 32) : cb;
+        if (la != lb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool constant_time_token_eq(std::string_view candidate, std::string_view secret) noexcept {
+    if (secret.empty() || candidate.empty()) {
+        return false;
+    }
+    volatile unsigned char diff = (candidate.size() == secret.size()) ? 0U : 1U;
+    for (size_t i = 0; i < secret.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(candidate[i % candidate.size()]);
+        const unsigned char s = static_cast<unsigned char>(secret[i]);
+        diff = static_cast<unsigned char>(diff | (c ^ s));
+    }
+    return diff == 0U;
+}
+
+struct ParsedHttpHeaders {
+    std::string_view host;
+    std::string_view origin;
+    std::string_view authorization;
+    std::string_view cookie;
+    bool has_content_length = false;
+    size_t content_length = 0;
+    bool invalid = false;
+};
+
+ParsedHttpHeaders parse_http_headers(std::string_view header_block) noexcept {
+    ParsedHttpHeaders out;
+    size_t pos = header_block.find('\n');
+    if (pos == std::string_view::npos) {
+        return out;
+    }
+    ++pos;
+    while (pos < header_block.size()) {
+        size_t eol = header_block.find('\n', pos);
+        if (eol == std::string_view::npos) {
+            eol = header_block.size();
+        }
+        std::string_view line = header_block.substr(pos, eol - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+        pos = (eol < header_block.size()) ? (eol + 1) : eol;
+        if (line.empty()) {
+            break;
+        }
+        const size_t colon = line.find(':');
+        if (colon == std::string_view::npos || colon == 0) {
+            out.invalid = true;
+            return out;
+        }
+        const std::string_view name = line.substr(0, colon);
+        for (const unsigned char c : name) {
+            if (c <= 0x20 || c >= 0x7f) {
+                out.invalid = true;
+                return out;
+            }
+        }
+        const std::string_view val = trim_http_ows(line.substr(colon + 1));
+        if (ascii_iequals(name, "host")) {
+            out.host = val;
+        } else if (ascii_iequals(name, "origin")) {
+            out.origin = val;
+        } else if (ascii_iequals(name, "authorization")) {
+            out.authorization = val;
+        } else if (ascii_iequals(name, "cookie")) {
+            out.cookie = val;
+        } else if (ascii_iequals(name, "content-length")) {
+            if (val.empty()) {
+                out.invalid = true;
+                return out;
+            }
+            size_t cl = 0;
+            const auto [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), cl);
+            if (ec != std::errc{} || ptr != val.data() + val.size()) {
+                out.invalid = true;
+                return out;
+            }
+            if (out.has_content_length && out.content_length != cl) {
+                out.invalid = true;
+                return out;
+            }
+            out.has_content_length = true;
+            out.content_length = cl;
+        }
+    }
+    return out;
+}
+
+std::string_view extract_bearer_token(std::string_view auth_header) noexcept {
+    if (auth_header.size() < 7) {
+        return {};
+    }
+    if (!ascii_iequals(auth_header.substr(0, 6), "bearer") ||
+        (auth_header[6] != ' ' && auth_header[6] != '\t')) {
+        return {};
+    }
+    return trim_http_ows(auth_header.substr(7));
+}
+
+std::string_view extract_cookie_token(std::string_view cookie_header,
+                                      std::string_view cookie_name) noexcept {
+    size_t pos = 0;
+    while (pos < cookie_header.size()) {
+        size_t semi = cookie_header.find(';', pos);
+        if (semi == std::string_view::npos) {
+            semi = cookie_header.size();
+        }
+        std::string_view part = trim_http_ows(cookie_header.substr(pos, semi - pos));
+        pos = (semi < cookie_header.size()) ? (semi + 1) : semi;
+        const size_t eq = part.find('=');
+        if (eq == std::string_view::npos) {
+            continue;
+        }
+        const std::string_view k = trim_http_ows(part.substr(0, eq));
+        if (k == cookie_name) {
+            return trim_http_ows(part.substr(eq + 1));
+        }
+    }
+    return {};
+}
+
+// Parse JSON {"token": "..."} from a small login payload without external dependencies.
+bool extract_json_token_field(std::string_view body, std::string& out_token) {
+    out_token.clear();
+    size_t i = 0;
+    auto skip_ws = [&]() {
+        while (i < body.size() &&
+               (body[i] == ' ' || body[i] == '\t' || body[i] == '\r' || body[i] == '\n')) {
+            ++i;
+        }
+    };
+    auto parse_str = [&](std::string& dst) -> bool {
+        dst.clear();
+        if (i >= body.size() || body[i] != '"') {
+            return false;
+        }
+        ++i;
+        while (i < body.size()) {
+            const char c = body[i++];
+            if (c == '"') {
+                return true;
+            }
+            if (static_cast<unsigned char>(c) < 0x20) {
+                return false;
+            }
+            if (c == '\\') {
+                if (i >= body.size()) {
+                    return false;
+                }
+                const char esc = body[i++];
+                switch (esc) {
+                    case '"': dst.push_back('"'); break;
+                    case '\\': dst.push_back('\\'); break;
+                    case '/': dst.push_back('/'); break;
+                    case 'b': dst.push_back('\b'); break;
+                    case 'f': dst.push_back('\f'); break;
+                    case 'n': dst.push_back('\n'); break;
+                    case 'r': dst.push_back('\r'); break;
+                    case 't': dst.push_back('\t'); break;
+                    default: return false;
+                }
+            } else {
+                dst.push_back(c);
+            }
+        }
+        return false;
+    };
+
+    skip_ws();
+    if (i >= body.size() || body[i] != '{') {
+        return false;
+    }
+    ++i;
+    while (i < body.size()) {
+        skip_ws();
+        if (i < body.size() && body[i] == '}') {
+            return false;
+        }
+        std::string key;
+        if (!parse_str(key)) {
+            return false;
+        }
+        skip_ws();
+        if (i >= body.size() || body[i] != ':') {
+            return false;
+        }
+        ++i;
+        skip_ws();
+        if (key == "token") {
+            return parse_str(out_token);
+        }
+        // Skip unsupported value cleanly only if string, otherwise fail safely.
+        std::string ignored;
+        if (!parse_str(ignored)) {
+            return false;
+        }
+        skip_ws();
+        if (i < body.size() && body[i] == ',') {
+            ++i;
+            continue;
+        }
+        break;
+    }
+    return false;
+}
+
+// Verify browser Origin header matches Host header on mutating requests (CSRF defense).
+bool is_same_origin_request(std::string_view origin, std::string_view host) noexcept {
+    if (origin.empty()) {
+        return true;  // Non-browser / CLI client (curl, inspector-doctor, etc.)
+    }
+    if (host.empty() || ascii_iequals(origin, "null")) {
+        return false;
+    }
+    std::string_view rest = origin;
+    std::string_view default_port;
+    if (origin.size() > 7 && ascii_iequals(origin.substr(0, 7), "http://")) {
+        rest = origin.substr(7);
+        default_port = "80";
+    } else if (origin.size() > 8 && ascii_iequals(origin.substr(0, 8), "https://")) {
+        rest = origin.substr(8);
+        default_port = "443";
+    } else {
+        return false;
+    }
+    const size_t slash = rest.find('/');
+    const std::string_view origin_auth =
+        (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
+    if (origin_auth.empty()) {
+        return false;
+    }
+    if (ascii_iequals(origin_auth, host)) {
+        return true;
+    }
+    // Also tolerate explicit default port on one side (e.g. Origin http://localhost vs Host localhost:80).
+    auto split_host_port = [](std::string_view auth, std::string_view& h, std::string_view& p) {
+        if (!auth.empty() && auth.front() == '[') {
+            const size_t rb = auth.find(']');
+            if (rb == std::string_view::npos) {
+                h = auth;
+                p = {};
+                return;
+            }
+            h = auth.substr(0, rb + 1);
+            if (rb + 1 < auth.size() && auth[rb + 1] == ':') {
+                p = auth.substr(rb + 2);
+            } else {
+                p = {};
+            }
+            return;
+        }
+        const size_t colon = auth.rfind(':');
+        if (colon == std::string_view::npos) {
+            h = auth;
+            p = {};
+        } else {
+            h = auth.substr(0, colon);
+            p = auth.substr(colon + 1);
+        }
+    };
+    std::string_view oh, op, hh, hp;
+    split_host_port(origin_auth, oh, op);
+    split_host_port(host, hh, hp);
+    if (op.empty()) op = default_port;
+    if (hp.empty()) hp = default_port;
+    return ascii_iequals(oh, hh) && op == hp;
 }
 
 bool read_file_bytes(const std::string& path, std::string& out) {
@@ -2526,8 +2821,53 @@ std::string build_trends_json(const TrendsResult& r) {
 
 }  // namespace
 
+bool is_valid_auth_token(std::string_view token) noexcept {
+    if (token.empty() || token.size() > 256) {
+        return false;
+    }
+    for (const unsigned char c : token) {
+        if (c <= 0x20 || c >= 0x7f || c == ';' || c == ',' || c == '"' || c == '\\') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_loopback_bind_host(std::string_view host) noexcept {
+    if (host == "127.0.0.1" || host == "localhost" || host == "::1") {
+        return true;
+    }
+    struct in_addr addr {};
+    const std::string host_str(host);
+    if (::inet_pton(AF_INET, host_str.c_str(), &addr) == 1) {
+        const uint32_t ip = ntohl(addr.s_addr);
+        return (ip >> 24) == 127U;
+    }
+    return false;
+}
+
 HttpServer::~HttpServer() {
     stop();
+}
+
+void HttpServer::set_auth_token(const std::string& token) {
+    std::lock_guard<std::mutex> lock(policy_mu_);
+    auth_token_ = token;
+}
+
+bool HttpServer::auth_required() const {
+    std::lock_guard<std::mutex> lock(policy_mu_);
+    return !auth_token_.empty();
+}
+
+HttpServerStats HttpServer::stats() const noexcept {
+    return HttpServerStats{
+        .total_requests = total_requests_.load(std::memory_order_relaxed),
+        .auth_failures = auth_failures_.load(std::memory_order_relaxed),
+        .csrf_rejections = csrf_rejections_.load(std::memory_order_relaxed),
+        .bad_requests = bad_requests_.load(std::memory_order_relaxed),
+        .sse_clients = sse_client_count_.load(std::memory_order_relaxed),
+    };
 }
 
 bool HttpServer::start(const std::string& host,
@@ -2560,10 +2900,16 @@ bool HttpServer::start(const std::string& host,
     addr.sin_port = htons(port);
     if (host.empty() || host == "0.0.0.0") {
         addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        bind_non_loopback_ = true;
+    } else if (host == "localhost") {
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        bind_non_loopback_ = false;
     } else if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
         std::fprintf(stderr, "inspectord: invalid HTTP bind host: %s\n", host.c_str());
         stop();
         return false;
+    } else {
+        bind_non_loopback_ = !is_loopback_bind_host(host);
     }
 
     if (::bind(listen_fd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
@@ -2599,6 +2945,7 @@ void HttpServer::stop() noexcept {
         ::close(fd);
     }
     sse_clients_.clear();
+    sse_client_count_.store(0, std::memory_order_relaxed);
 
     if (listen_fd_ >= 0) {
         ::close(listen_fd_);
@@ -2706,6 +3053,7 @@ void HttpServer::broadcast_pending_sse() {
             ++it;
         }
     }
+    sse_client_count_.store(sse_clients_.size(), std::memory_order_relaxed);
 }
 
 void HttpServer::send_sse_keepalive() {
@@ -2724,42 +3072,127 @@ void HttpServer::send_sse_keepalive() {
             ++it;
         }
     }
+    sse_client_count_.store(sse_clients_.size(), std::memory_order_relaxed);
 }
 
 void HttpServer::handle_http_client(int fd) {
+    total_requests_.fetch_add(1, std::memory_order_relaxed);
+
     struct timeval tv {};
     tv.tv_sec = 2;
     tv.tv_usec = 0;
     (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
+    const uint64_t deadline_ns = inspector::monotonic_now_ns() + kHttpReadTimeoutNs;
+
+    auto poll_readable = [&](int& remaining_ms_out) -> bool {
+        const uint64_t now = inspector::monotonic_now_ns();
+        if (now >= deadline_ns) {
+            return false;
+        }
+        const uint64_t rem_ns = deadline_ns - now;
+        remaining_ms_out = static_cast<int>(std::max<uint64_t>(1, (rem_ns + 999'999ULL) / 1'000'000ULL));
+        struct pollfd pfd {};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        while (true) {
+            const int rc = ::poll(&pfd, 1, remaining_ms_out);
+            if (rc > 0) {
+                return true;
+            }
+            if (rc < 0 && errno == EINTR) {
+                const uint64_t now2 = inspector::monotonic_now_ns();
+                if (now2 >= deadline_ns) {
+                    return false;
+                }
+                remaining_ms_out = static_cast<int>(
+                    std::max<uint64_t>(1, ((deadline_ns - now2) + 999'999ULL) / 1'000'000ULL));
+                continue;
+            }
+            return false;
+        }
+    };
+
     std::string req;
     req.reserve(1024);
     char buf[2048];
+    size_t hdr_end = std::string::npos;
+    size_t hdr_delim_len = 0;
+    bool hit_hdr_cap = false;
+
     while (req.size() < kMaxHttpRequestBytes) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        int rem_ms = 0;
+        if (!poll_readable(rem_ms)) {
+            break;
+        }
+        const size_t avail = kMaxHttpRequestBytes - req.size();
+        const ssize_t n = ::recv(fd, buf, std::min(sizeof(buf), avail), 0);
         if (n <= 0) {
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
             break;
         }
         req.append(buf, static_cast<size_t>(n));
-        if (req.find("\r\n\r\n") != std::string::npos || req.find("\n\n") != std::string::npos) {
+        const size_t crlf = req.find("\r\n\r\n");
+        const size_t lflf = req.find("\n\n");
+        if (crlf != std::string::npos && (lflf == std::string::npos || crlf < lflf)) {
+            hdr_end = crlf;
+            hdr_delim_len = 4;
+            break;
+        }
+        if (lflf != std::string::npos) {
+            hdr_end = lflf;
+            hdr_delim_len = 2;
+            break;
+        }
+        if (req.size() >= kMaxHttpRequestBytes) {
+            hit_hdr_cap = true;
             break;
         }
     }
 
-    const size_t line_end = req.find('\n');
-    if (line_end == std::string::npos) {
+    if (hit_hdr_cap) {
+        bad_requests_.fetch_add(1, std::memory_order_relaxed);
+        send_http_response(fd,
+                           431,
+                           "Request Header Fields Too Large",
+                           "application/json",
+                           "{\"error\":\"request headers too large\"}");
         ::close(fd);
         return;
     }
 
-    std::string_view req_line(req.data(), line_end);
+    if (hdr_end == std::string::npos) {
+        if (!req.empty()) {
+            bad_requests_.fetch_add(1, std::memory_order_relaxed);
+            send_http_response(
+                fd, 400, "Bad Request", "application/json", "{\"error\":\"incomplete request\"}");
+        }
+        ::close(fd);
+        return;
+    }
+
+    const std::string_view header_block(req.data(), hdr_end);
+    if (header_block.find('\0') != std::string_view::npos) {
+        bad_requests_.fetch_add(1, std::memory_order_relaxed);
+        send_http_response(
+            fd, 400, "Bad Request", "application/json", "{\"error\":\"malformed header\"}");
+        ::close(fd);
+        return;
+    }
+
+    const size_t line_end = header_block.find('\n');
+    std::string_view req_line =
+        (line_end == std::string_view::npos) ? header_block : header_block.substr(0, line_end);
     if (!req_line.empty() && req_line.back() == '\r') {
         req_line.remove_suffix(1);
     }
 
     const size_t sp1 = req_line.find(' ');
-    if (sp1 == std::string_view::npos) {
+    if (sp1 == std::string_view::npos || sp1 == 0) {
+        bad_requests_.fetch_add(1, std::memory_order_relaxed);
         send_http_response(fd, 400, "Bad Request", "application/json", "{\"error\":\"bad request\"}");
         ::close(fd);
         return;
@@ -2769,11 +3202,177 @@ void HttpServer::handle_http_client(int fd) {
     const std::string_view target =
         (sp2 == std::string_view::npos) ? req_line.substr(sp1 + 1)
                                         : req_line.substr(sp1 + 1, sp2 - sp1 - 1);
+    if (target.empty() || target.front() != '/') {
+        bad_requests_.fetch_add(1, std::memory_order_relaxed);
+        send_http_response(
+            fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid request target\"}");
+        ::close(fd);
+        return;
+    }
+
+    const ParsedHttpHeaders headers = parse_http_headers(header_block);
+    if (headers.invalid) {
+        bad_requests_.fetch_add(1, std::memory_order_relaxed);
+        send_http_response(
+            fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid headers\"}");
+        ::close(fd);
+        return;
+    }
+    if (headers.has_content_length && headers.content_length > kMaxHttpBodyBytes) {
+        bad_requests_.fetch_add(1, std::memory_order_relaxed);
+        send_http_response(fd,
+                           413,
+                           "Payload Too Large",
+                           "application/json",
+                           "{\"error\":\"request body too large\"}");
+        ::close(fd);
+        return;
+    }
+
+    std::string body_bytes;
+    if (headers.has_content_length && headers.content_length > 0) {
+        const size_t body_start = hdr_end + hdr_delim_len;
+        if (req.size() > body_start) {
+            const size_t already = std::min(headers.content_length, req.size() - body_start);
+            body_bytes.assign(req.data() + body_start, already);
+        }
+        while (body_bytes.size() < headers.content_length) {
+            int rem_ms = 0;
+            if (!poll_readable(rem_ms)) {
+                break;
+            }
+            const size_t need = headers.content_length - body_bytes.size();
+            const ssize_t n = ::recv(fd, buf, std::min(sizeof(buf), need), 0);
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            body_bytes.append(buf, static_cast<size_t>(n));
+        }
+        if (body_bytes.size() < headers.content_length) {
+            bad_requests_.fetch_add(1, std::memory_order_relaxed);
+            send_http_response(
+                fd, 400, "Bad Request", "application/json", "{\"error\":\"truncated request body\"}");
+            ::close(fd);
+            return;
+        }
+    }
 
     const size_t qpos = target.find('?');
     const std::string_view path = (qpos == std::string_view::npos) ? target : target.substr(0, qpos);
     const std::string_view query =
         (qpos == std::string_view::npos) ? std::string_view{} : target.substr(qpos + 1);
+
+    // Cross-origin CSRF defense on all mutating endpoints (including localhost unauthenticated).
+    if ((method == "POST" || method == "DELETE" || method == "PUT" || method == "PATCH") &&
+        !is_same_origin_request(headers.origin, headers.host)) {
+        csrf_rejections_.fetch_add(1, std::memory_order_relaxed);
+        send_http_response(fd,
+                           403,
+                           "Forbidden",
+                           "application/json",
+                           "{\"error\":\"cross-origin request rejected\"}");
+        ::close(fd);
+        return;
+    }
+
+    std::string required_token;
+    {
+        std::lock_guard<std::mutex> lock(policy_mu_);
+        required_token = auth_token_;
+    }
+    const bool is_auth_required = !required_token.empty();
+    bool is_authenticated = !is_auth_required;
+    if (is_auth_required) {
+        const std::string_view bearer = extract_bearer_token(headers.authorization);
+        const std::string_view cookie_tok =
+            extract_cookie_token(headers.cookie, "inspectord_token");
+        if (constant_time_token_eq(bearer, required_token) ||
+            constant_time_token_eq(cookie_tok, required_token)) {
+            is_authenticated = true;
+        }
+    }
+
+    // Auth status / login / logout endpoints (always reachable so Web UI can authenticate).
+    if (method == "GET" && path == "/api/auth/status") {
+        char body[128];
+        std::snprintf(body,
+                      sizeof(body),
+                      "{\"auth_required\":%s,\"authenticated\":%s}",
+                      is_auth_required ? "true" : "false",
+                      is_authenticated ? "true" : "false");
+        send_http_response(fd, 200, "OK", "application/json", body);
+        ::close(fd);
+        return;
+    }
+
+    if (method == "POST" && path == "/api/auth/login") {
+        if (!is_auth_required) {
+            send_http_response(fd,
+                               200,
+                               "OK",
+                               "application/json",
+                               "{\"authenticated\":true,\"auth_required\":false}");
+            ::close(fd);
+            return;
+        }
+        std::string supplied;
+        const std::string_view bearer = extract_bearer_token(headers.authorization);
+        if (!bearer.empty()) {
+            supplied.assign(bearer);
+        } else if (!body_bytes.empty()) {
+            (void)extract_json_token_field(body_bytes, supplied);
+        }
+        if (constant_time_token_eq(supplied, required_token)) {
+            const std::string set_cookie =
+                "Set-Cookie: inspectord_token=" + required_token +
+                "; HttpOnly; SameSite=Strict; Path=/\r\n";
+            send_http_response(fd,
+                               200,
+                               "OK",
+                               "application/json",
+                               "{\"authenticated\":true,\"auth_required\":true}",
+                               set_cookie.c_str());
+        } else {
+            auth_failures_.fetch_add(1, std::memory_order_relaxed);
+            send_http_response(fd,
+                               401,
+                               "Unauthorized",
+                               "application/json",
+                               "{\"error\":\"invalid token\",\"auth_required\":true}",
+                               "WWW-Authenticate: Bearer realm=\"inspectord\"\r\n");
+        }
+        ::close(fd);
+        return;
+    }
+
+    if (method == "POST" && path == "/api/auth/logout") {
+        send_http_response(
+            fd,
+            200,
+            "OK",
+            "application/json",
+            "{\"authenticated\":false}",
+            "Set-Cookie: inspectord_token=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0\r\n");
+        ::close(fd);
+        return;
+    }
+
+    // Enforce authentication on all /api/* routes except /api/auth/* and minimal /api/health.
+    if (is_auth_required && !is_authenticated && path.starts_with("/api/") &&
+        !(method == "GET" && path == "/api/health")) {
+        auth_failures_.fetch_add(1, std::memory_order_relaxed);
+        send_http_response(fd,
+                           401,
+                           "Unauthorized",
+                           "application/json",
+                           "{\"error\":\"unauthorized\",\"auth_required\":true}",
+                           "WWW-Authenticate: Bearer realm=\"inspectord\"\r\n");
+        ::close(fd);
+        return;
+    }
 
     // Server-Sent Events stream for realtime request notifications.
     if (method == "GET" && path == "/api/events") {
@@ -2786,12 +3385,16 @@ void HttpServer::handle_http_client(int fd) {
         constexpr const char kSseHeader[] =
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/event-stream\r\n"
-            "Cache-Control: no-cache\r\n"
+            "Cache-Control: no-store\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "X-Frame-Options: DENY\r\n"
+            "Referrer-Policy: no-referrer\r\n"
             "Connection: keep-alive\r\n"
             "\r\n"
             ": connected\n\n";
         if (send_all(fd, kSseHeader, sizeof(kSseHeader) - 1)) {
             sse_clients_.push_back(fd);
+            sse_client_count_.store(sse_clients_.size(), std::memory_order_relaxed);
             return;  // Keep fd open in sse_clients_
         }
         ::close(fd);
@@ -2799,6 +3402,17 @@ void HttpServer::handle_http_client(int fd) {
     }
 
     if (method == "GET" && path == "/api/health") {
+        // Unauthenticated liveness probe when auth is enabled: return minimal OK without leaking
+        // trace counts, OTLP endpoints, or internal daemon telemetry.
+        if (is_auth_required && !is_authenticated) {
+            send_http_response(fd,
+                               200,
+                               "OK",
+                               "application/json",
+                               "{\"status\":\"ok\",\"auth_required\":true}");
+            ::close(fd);
+            return;
+        }
         const int64_t count = storage_.count_traces();
         bool has_budgets = false;
         {
@@ -2809,12 +3423,54 @@ void HttpServer::handle_http_client(int fd) {
         if (otlp_stats_provider_) {
             otlp = otlp_stats_provider_();
         }
+        const bool have_srv_stats = static_cast<bool>(server_stats_provider_);
+        const ServerStats srv_stats = have_srv_stats ? server_stats_provider_() : ServerStats{};
+        const HttpServerStats http_stats = stats();
+
         std::string body;
-        body.reserve(256 + otlp.endpoint.size() + otlp.last_error.size());
-        body.append("{\"status\":\"ok\",\"traces\":");
+        body.reserve(512 + otlp.endpoint.size() + otlp.last_error.size());
+        body.append("{\"status\":\"ok\",\"version\":");
+        inspector::append_json_string(body, INSPECTOR_VERSION_STR);
+        body.append(",\"auth_required\":");
+        body.append(is_auth_required ? "true" : "false");
+        body.append(",\"bind_non_loopback\":");
+        body.append(bind_non_loopback_ ? "true" : "false");
+        body.append(",\"traces\":");
         body.append(std::to_string(count));
         body.append(",\"budgets_configured\":");
         body.append(has_budgets ? "true" : "false");
+        body.append(",\"http\":{\"total_requests\":");
+        body.append(std::to_string(http_stats.total_requests));
+        body.append(",\"auth_failures\":");
+        body.append(std::to_string(http_stats.auth_failures));
+        body.append(",\"csrf_rejections\":");
+        body.append(std::to_string(http_stats.csrf_rejections));
+        body.append(",\"bad_requests\":");
+        body.append(std::to_string(http_stats.bad_requests));
+        body.append(",\"sse_clients\":");
+        body.append(std::to_string(http_stats.sse_clients));
+        body.push_back('}');
+        if (have_srv_stats) {
+            body.append(",\"ingest\":{\"accepted_connections\":");
+            body.append(std::to_string(srv_stats.accepted_connections));
+            body.append(",\"ingested_traces\":");
+            body.append(std::to_string(srv_stats.ingested_traces));
+            body.append(",\"invalid_frames\":");
+            body.append(std::to_string(srv_stats.invalid_frames));
+            body.append(",\"storage_errors\":");
+            body.append(std::to_string(srv_stats.storage_errors));
+            body.append(",\"timed_out_connections\":");
+            body.append(std::to_string(srv_stats.timed_out_connections));
+            body.append(",\"dropped_overload\":");
+            body.append(std::to_string(srv_stats.dropped_overload));
+            body.append(",\"queued_frames\":");
+            body.append(std::to_string(srv_stats.queued_frames));
+            body.append(",\"queued_bytes\":");
+            body.append(std::to_string(srv_stats.queued_bytes));
+            body.append(",\"active_clients\":");
+            body.append(std::to_string(srv_stats.active_clients));
+            body.push_back('}');
+        }
         body.append(",\"otlp\":{\"enabled\":");
         body.append(otlp.enabled ? "true" : "false");
         if (otlp.enabled) {

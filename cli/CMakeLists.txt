@@ -3,6 +3,9 @@ add_executable(inspector-dump
 )
 
 target_link_libraries(inspector-dump PRIVATE inspector_core)
+target_compile_definitions(inspector-dump PRIVATE
+    INSPECTOR_VERSION_STR="${PROJECT_VERSION}"
+)
 target_compile_options(inspector-dump PRIVATE
     -Wall
     -Wextra
